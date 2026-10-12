@@ -43,6 +43,230 @@ pack นี้มีข้อเท็จจริงจากระบบเด
 **39** ข้อรับประกันที่ผ่าน · **0** ไม่ผ่าน · **12** ตารางที่รันจริง · **26** index · **6** trigger · **8** ฟังก์ชัน
 
 
+## แผนภาพ
+
+เขียนด้วย Mermaid · GitHub เรนเดอร์ให้เอง แก้ข้อความในนี้ได้ตรงๆ ไม่ต้องวาดใหม่
+
+### เส้นทางของหนึ่งคำขอ
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Cus as ลูกค้า
+    participant Api as api
+    participant Db as postgres
+    participant Kms as KMS
+    participant Sms as ผู้ให้บริการ SMS
+    participant Wrk as worker
+    participant Ch as chain
+
+    Note over Cus,Ch: pack นี้มีข้อเท็จจริงจากระบบเดิมห้าข้อ · F6 F7 F10 F12 F13
+
+    rect rgb(238,244,252)
+        Note over Cus,Sms: ขอ OTP
+        Cus->>Api: POST /v1/auth/otp/request · phone
+        Note right of Api: normalize ทันที · 0812345678 และ +66812345678<br/>และ 66812345678 ได้ค่าเดียวกัน<br/>ไม่ตรงกันจะได้สองบัญชีสำหรับคนเดียว
+        Api->>Kms: ขอ pepper
+        Note right of Api: code_hash = HMAC(pepper, challengeId:code)<br/>ไม่ใช่ sha256 เปล่า · OTP หกหลักมีล้านแบบ<br/>sha256 ของทั้งล้านแบบคำนวณเสร็จในเสี้ยววินาที
+        Api->>Db: UPDATE challenge เก่าเป็น EXPIRED
+        Api->>Db: INSERT otp_challenge (เก็บแต่ code_hash)
+        Note right of Db: trg_throttle_check<br/>รอ 60 วินาที · 5 ครั้งต่อชั่วโมง<br/>ไม่มีข้อนี้ ใครก็ส่ง SMS รบกวนเบอร์คนอื่นฟรี
+        Api->>Db: COMMIT
+        Api->>Sms: ส่ง OTP (หลัง commit)
+        Note right of Api: ส่งก่อน commit แล้ว transaction ล้ม<br/>ลูกค้าได้รหัสที่ใช้ไม่ได้
+        Api-->>Cus: 202 challengeId · expiresAt
+        Note right of Cus: F6 · ไม่มีช่อง OTP ในคำตอบ<br/>ฐานข้อมูลก็ไม่มีที่เก็บ · ไม่มีอะไรให้คืน
+    end
+
+    rect rgb(252,240,238)
+        Note over Cus,Db: ยืนยัน · F7
+        Cus->>Api: POST /v1/auth/otp/verify<br/>challengeId · code
+        Note right of Cus: ไม่มีช่องเบอร์โทรในคำขอ<br/>F7 · ระบบเดิมเขียนทับเบอร์ด้วยค่าจาก body
+        Api->>Kms: ขอ pepper
+        Api->>Db: f_verify_otp(challengeId, code, pepper)
+        Note right of Db: SELECT FOR UPDATE ล็อกแถวไว้<br/>นับครั้ง · ล็อก · เทียบ hash ใน transaction เดียว<br/>แยกหลายคำสั่งจะมีช่องให้ยิงขนานแล้วลองเกิน (F1)<br/><br/>attempts นับ "การเดา" ไม่ใช่ "การเรียก"<br/>เรียกตอนล็อกแล้วไม่ใช่การเดา
+    end
+
+    alt รหัสถูก
+        Db-->>Api: OK · challenge เป็น VERIFIED
+        Api->>Db: set_config app.verified_challenge
+        Api->>Db: INSERT customer
+        Note right of Db: trg_customer_phone_from_challenge<br/>เบอร์ต้องตรงกับ challenge ที่ VERIFIED<br/>F7 ปิดที่ชั้นข้อมูลด้วย ไม่ใช่แค่ชั้น API
+        Api->>Db: INSERT operation CUSTOMER_PROVISION + outbox
+        Api->>Db: INSERT customer_session (เก็บแต่ token_hash)
+        Api-->>Cus: 200 accessToken ทันที
+        Note right of Cus: F12 · ระบบเดิมคืน 201 ไม่มี token<br/>ลูกค้าต้องไป login อีกรอบ
+
+    else รหัสผิด
+        Db-->>Api: WRONG_CODE
+        Api-->>Cus: 401 attemptsLeft
+    else ผิดครบ 5 ครั้ง
+        Db-->>Api: WRONG_CODE · challenge LOCKED
+        Note right of Db: เบอร์ถูกล็อก 30 นาทีด้วย
+        Api-->>Cus: 401 attemptsLeft 0
+    end
+
+    rect rgb(238,248,240)
+        Note over Wrk,Ch: provision wallet · F10 F13 L6
+        Wrk->>Db: claim outbox
+        Wrk->>Kms: createWallet(customerId)
+        Note right of Kms: KMS สร้าง key และเก็บไว้เอง<br/>เราได้แค่ address กับ ref<br/>ไม่มีจุดไหนที่ key ผ่านมือเรา
+        Kms-->>Wrk: address · keyRef
+        Wrk->>Ch: ส่ง tx
+        Wrk->>Db: INSERT wallet (address · kms_key_ref)
+        Note right of Db: ตารางไม่มีคอลัมน์ private key<br/>และ event trigger ปฏิเสธ DDL ที่จะเพิ่มในอนาคต
+        Wrk->>Db: UPDATE customer ACTIVE
+    end
+```
+
+### ตารางที่ flow นี้แตะ
+
+```mermaid
+erDiagram
+    otp_challenge ||--o{ otp_attempt : "ทุกการเรียก"
+    customer ||--o{ customer_session : "เข้าสู่ระบบ"
+    operation ||--o{ operation_step : "หนึ่งขั้น"
+    operation ||--o{ outbox : "commit พร้อมกัน"
+    operation ||--o{ operation_event : "ทุก transition"
+    operation ||--o| idempotency_key : "คำตอบที่เก็บไว้"
+    signer ||--o{ operation_step : "เซ็น"
+
+    customer {
+        text id PK
+        text phone_e164 "UNIQUE · มาจาก challenge ไม่ใช่จาก request"
+        text display_name
+        customer_status status "PENDING_WALLET ก่อน ACTIVE"
+        timestamptz phone_verified_at "แก้ไม่ได้"
+    }
+
+    wallet {
+        bytea address PK
+        text owner_kind "UNIQUE กับ owner_id"
+        text owner_id
+        text kms_key_ref "kms:// เท่านั้น · ไม่มีคอลัมน์ key และไม่มีวันมี"
+        wallet_status status
+    }
+
+    otp_challenge {
+        text id PK
+        text phone_e164 "UNIQUE เฉพาะที่ยัง PENDING · แก้ไม่ได้"
+        bytea code_hash "HMAC กับ pepper · ไม่มีที่เก็บ OTP เอง"
+        text pepper_ref "kms:// · pepper ไม่อยู่ในฐานข้อมูล"
+        challenge_status status
+        integer attempts "นับการเดา ไม่ใช่การเรียก"
+        integer max_attempts "ค่าตั้งต้น 5"
+        timestamptz expires_at "แก้ไม่ได้ · ยืดอายุย้อนหลังไม่ได้"
+        timestamptz verified_at
+        timestamptz consumed_at "ใช้สมัครได้ครั้งเดียว"
+    }
+
+    otp_attempt {
+        text id PK
+        text challenge_id FK
+        integer attempt_no "UNIQUE กับ challenge_id"
+        attempt_result result "LOCKED และ EXPIRED ไม่นับเป็นการเดา"
+        bytea ip_hash "hash ไม่ใช่ ip"
+    }
+
+    phone_throttle {
+        text phone_e164 PK
+        integer sent_count "5 ครั้งต่อชั่วโมง"
+        timestamptz last_sent_at "รอ 60 วินาทีก่อนขอใหม่"
+        timestamptz locked_until "ใส่ผิดครบครั้ง ล็อก 30 นาที"
+    }
+
+    customer_session {
+        text id PK
+        text customer_id FK
+        bytea token_hash "UNIQUE · ไม่มีคอลัมน์เก็บ token"
+        timestamptz expires_at
+        timestamptz revoked_at
+    }
+
+    idempotency_key {
+        text id PK
+        text scope "UNIQUE กับ key"
+        bytea fingerprint "hash ตรงๆ · ห้าม HMAC (IK-23)"
+        jsonb response_body
+    }
+
+    operation {
+        text id PK
+        text actor_scope
+        operation_kind kind "CUSTOMER_PROVISION"
+        operation_status status "ค้างได้ทีละงานต่อลูกค้า"
+        text subject_id
+    }
+
+    operation_step {
+        text id PK
+        integer step_index "1 เท่านั้น · provisionWallet"
+        text name
+        bytea raw_tx "R2 · commit ก่อน broadcast"
+        step_status status
+    }
+
+    signer {
+        bytea address PK
+        text key_ref "kms:// · ไม่มี private key ในฐานข้อมูล"
+    }
+
+    outbox {
+        text id PK
+        text topic "customer.provision.v1"
+        timestamptz sent_at
+    }
+
+    operation_event {
+        text id PK
+        operation_status to_status
+        actor_type actor
+    }
+```
+
+### วงจรชีวิตของสิ่งที่ feature นี้ดูแล
+
+```mermaid
+stateDiagram-v2
+    direction TB
+
+    [*] --> PENDING : ขอ OTP · ส่ง SMS
+
+    note right of PENDING
+        ฐานข้อมูลเก็บแต่ code_hash
+        ไม่มีที่เก็บ OTP เอง
+        ขอใหม่ = อันนี้ EXPIRED ทันที
+    end note
+
+    PENDING --> VERIFIED : รหัสถูก
+    PENDING --> LOCKED : ผิดครบ 5 ครั้ง
+    PENDING --> EXPIRED : หมดเวลา หรือขอใหม่
+
+    VERIFIED --> CONSUMED : ใช้สมัครหรือเข้าสู่ระบบแล้ว
+    VERIFIED --> EXPIRED : หมดเวลาก่อนใช้
+
+    note right of VERIFIED
+        สถานะเดียวที่ใช้สมัครได้
+        trg_customer_phone_from_challenge
+        บังคับว่าเบอร์ต้องตรงกับที่นี่
+    end note
+
+    note left of LOCKED
+        เบอร์ถูกล็อก 30 นาทีด้วย
+        ยิงรัวต่อยังถูกบันทึก
+        แต่ไม่นับเป็นการเดา
+    end note
+
+    note left of CONSUMED
+        ใช้ได้ครั้งเดียว
+        ปลายทาง ออกไปไหนไม่ได้
+    end note
+
+    LOCKED --> [*]
+    EXPIRED --> [*]
+    CONSUMED --> [*]
+```
+
 ## "ไม่มีวันมี" ในรูปของกลไก
 
 `L6` เขียนว่าตาราง `wallet` ไม่มีคอลัมน์ private key **ไม่มีวันมี**

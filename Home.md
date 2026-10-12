@@ -21,6 +21,7 @@
 | คนที่จะต่อ API | [API ทั้งหมด](API-Reference) |
 | คนที่ดูฐานข้อมูล | [ตารางทั้งหมด](Database-Tables) |
 | คนรีวิว pull request | [Definition of Done](Definition-of-Done) |
+| คนที่อยากเห็นภาพก่อน | [สารบัญแผนภาพ 44 ภาพ](Diagrams) |
 | คนที่ต้องตัดสินใจ | [เรื่องที่ยังไม่ตัดสิน](Open-Decisions) |
 
 ## Feature ทั้ง 14

@@ -24,6 +24,189 @@ pack05/
 **20** ข้อรับประกันที่ผ่าน · **0** ไม่ผ่าน · **15** ตารางที่รันจริง · **32** index · **2** trigger · **3** ฟังก์ชัน
 
 
+## แผนภาพ
+
+เขียนด้วย Mermaid · GitHub เรนเดอร์ให้เอง แก้ข้อความในนี้ได้ตรงๆ ไม่ต้องวาดใหม่
+
+### เส้นทางของหนึ่งคำขอ
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as client
+    participant A as api
+    participant D as PostgreSQL
+    participant W as worker
+    participant N as chain
+    participant I as indexer
+    participant P as projector
+
+    rect rgb(248,249,250)
+    Note over C,D: ADMIT · api · transaction เดียว
+    C->>+A: POST /v1/point-transfers · { pointTypeId, recipients[243] }
+    A->>A: ผู้รับซ้ำกันไหม · amount เป็น string ไหม
+    A->>A: total = ผลรวมผ่าน bigint · ไม่แปลงเป็น number
+    A->>+D: BEGIN
+    A->>D: INSERT idempotency_key ON CONFLICT DO NOTHING
+    A->>D: SELECT point_type WHERE id AND merchant_id · ต้อง LIVE
+    A->>D: INSERT operation POINT_TRANSFER · PENDING
+    A->>D: INSERT operation_step ×3 · 100 + 100 + 43 คน
+    A->>D: INSERT reservation POINT_BALANCE · total
+    Note right of D: trigger ล็อก subject นี้<br/>แล้วตรวจ ผลรวม bucket ที่ยังไม่หมดอายุ<br/>ลบ reservation ที่ยังไม่ปล่อย
+    alt ยอดไม่พอ
+        D-->>A: check_violation
+        A-->>C: 422 INSUFFICIENT_POINTS + ยอดที่ใช้ได้จริง
+    else พอ
+        A->>D: INSERT outbox · point.transfer.v1
+        A->>D: UPDATE idempotency_key SET response 202
+        D-->>-A: COMMIT
+        A-->>-C: 202 { operationId, stepCount 3 }
+    end
+    end
+
+    Note over W,N: SUBMIT · worker · ยิงทีละ step
+    loop step 1 ถึง 3
+        W->>+D: claim outbox FOR UPDATE SKIP LOCKED
+        D-->>-W: operation + step ที่ยัง PENDING
+        W->>D: SELECT next_nonce FROM signer FOR UPDATE
+        W->>W: build raw_tx · batchTransfer(ผู้รับ 100 คน)
+        W->>D: UPDATE step SET raw_tx nonce · COMMIT ก่อน broadcast
+        W->>+N: eth_sendRawTransaction
+        N-->>-W: tx_hash
+        W->>D: UPDATE step → SUBMITTED
+    end
+
+    Note over I,N: OBSERVE · indexer · instance เดียว
+    I->>+N: eth_getLogs fromBlock = cursor
+    N-->>-I: Transfer × 243
+    I->>D: INSERT chain_event ON CONFLICT (tx_hash, log_index) DO NOTHING
+
+    Note over P,D: PROJECT · bucket และ ledger
+    P->>+D: chain_event WHERE applied_at IS NULL
+    D-->>-P: events
+    P->>P: epoch_index และ expires_at จาก genesis_at + epoch_seconds
+    Note right of P: คำนวณจากค่าคงที่ ไม่ใช่เวลาที่รัน<br/>replay แล้วได้ค่าเดิมเสมอ
+    P->>D: UPSERT bucket ของผู้รับ · amount += ที่ได้
+    P->>D: หัก bucket ของผู้ส่งแบบ FIFO · ใกล้หมดอายุก่อน
+    P->>D: INSERT ledger_entry DEBIT + CREDIT · ยอดต้องเท่ากัน
+
+    alt ทุก step FINALIZED
+        P->>D: operation → FINALIZED
+        P->>D: UPDATE reservation SET released_at
+        Note right of D: trigger เช็คว่า operation จบแล้วจริง<br/>ปล่อยตอน SUBMITTED ไม่ได้
+    else บาง step ล้ม
+        P->>D: operation → MANUAL_REVIEW
+        Note right of D: ยอดที่จองไว้ยังถูกกัน<br/>ต้องให้คนตัดสินก่อน
+    end
+
+    C->>+A: GET /v1/point-balances?pointTypeId&holderId
+    A->>D: f_available_points(...) + รายการ bucket
+    A-->>-C: { available, reserved, buckets[] }
+```
+
+### ตารางที่ flow นี้แตะ
+
+```mermaid
+erDiagram
+    MERCHANT        ||--o{ POINT_TYPE : "ออก point"
+    POINT_TYPE      ||--|| POINT_TYPE_CHAIN : "ค่าคงที่ของ contract"
+    POINT_TYPE      ||--o{ POINT_BALANCE_BUCKET : "ยอดแยกตาม epoch"
+    POINT_TYPE      ||--o{ LEDGER_ENTRY : "บัญชีคู่"
+    CUSTOMER        ||--o{ POINT_BALANCE_BUCKET : "ถือยอด"
+    IDEMPOTENCY_KEY ||--o| OPERATION : "ชี้ไปที่"
+    OPERATION       ||--o{ OPERATION_STEP : "ชุดละ 100 คน"
+    OPERATION       ||--|| OUTBOX : "ปลุก worker"
+    OPERATION       ||--|| RESERVATION : "กันยอดไว้"
+    OPERATION       ||--o{ LEDGER_ENTRY : "ลงบัญชี"
+
+    POINT_TYPE_CHAIN {
+        text point_type_id PK
+        bytea contract_address UK
+        timestamptz genesis_at "จุดเริ่มนับ epoch"
+        int epoch_seconds
+        int validity_epochs
+    }
+    POINT_BALANCE_BUCKET {
+        text id PK
+        text point_type_id UK
+        enum holder_kind UK "MERCHANT CUSTOMER"
+        text holder_id UK
+        int epoch_index UK "หนึ่งก้อนต่อ epoch"
+        numeric amount "78,0 · base units"
+        timestamptz received_at
+        timestamptz expires_at "ต้องหลัง received_at"
+    }
+    RESERVATION {
+        text id PK
+        text operation_id FK
+        enum subject_type "POINT_BALANCE คือยอด ไม่ใช่ของชิ้นเดียว"
+        text subject_id "pointTypeId|kind|holderId"
+        numeric amount "78,0"
+        timestamptz released_at "ปล่อยได้เมื่องานจบเท่านั้น"
+    }
+    LEDGER_ENTRY {
+        text id PK
+        text operation_id FK
+        text point_type_id FK
+        enum direction "DEBIT CREDIT"
+        numeric amount "78,0"
+        text chain_event_id "ที่มาจาก chain"
+    }
+    OPERATION {
+        text id PK
+        enum kind "POINT_TRANSFER"
+        enum status "PENDING..FINALIZED"
+        text subject_id "point_type_id"
+        jsonb payload "รายชื่อผู้รับ"
+    }
+    OPERATION_STEP {
+        text id PK
+        text operation_id FK
+        int step_index UK "1 2 3"
+        int recipient_count "ไม่เกิน 100"
+        bigint nonce UK
+        bytea raw_tx "COMMIT ก่อน broadcast"
+        bytea tx_hash UK
+    }
+    OUTBOX {
+        text id PK
+        text operation_id FK
+        text topic "point.transfer.v1"
+        timestamptz sent_at
+    }
+```
+
+### วงจรชีวิตของสิ่งที่ feature นี้ดูแล
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    state "ยอดถูกกันไว้" as HELD
+    state "ปล่อยคืน · ยอดกลับมาใช้ได้" as BACK
+    state "ปล่อย · ยอดถูกหักจริงแล้ว" as SPENT
+    state "ยังกันไว้ · รอคนตัดสิน" as STUCK
+
+    [*] --> HELD : COMMIT ของ ADMIT สำเร็จ
+    HELD --> HELD : step ทยอย SUBMITTED และ CONFIRMED
+    HELD --> SPENT : ทุก step FINALIZED
+    HELD --> BACK : CHAIN_REVERTED
+    HELD --> STUCK : บาง step สำเร็จ บาง step ล้ม
+    STUCK --> SPENT : คนตัดสินว่าจบ
+    STUCK --> BACK : คนตัดสินว่ายกเลิก
+    SPENT --> [*]
+    BACK --> [*]
+    note right of HELD
+        ยอดที่ใช้ได้ลดลงทันทีที่ ADMIT
+        ไม่ต้องรอ chain
+        คำขออื่นจึงจองเกินไม่ได้
+    end note
+    note right of STUCK
+        trigger กันไม่ให้ปล่อยยอด
+        ตอนที่งานยังไม่จบ
+        MANUAL_REVIEW ก็ปล่อยไม่ได้
+    end note
+```
+
 ## เรื่องใหญ่ที่สุดของ feature นี้ · ยอดบวกกันได้
 
 ชุดก่อนๆ กันของซ้ำด้วย partial unique index

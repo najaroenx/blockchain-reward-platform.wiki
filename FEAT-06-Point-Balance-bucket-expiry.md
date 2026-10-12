@@ -27,6 +27,154 @@ pack06/
 **20** ข้อรับประกันที่ผ่าน · **0** ไม่ผ่าน · **9** ตารางที่รันจริง · **14** index · **2** trigger · **7** ฟังก์ชัน
 
 
+## แผนภาพ
+
+เขียนด้วย Mermaid · GitHub เรนเดอร์ให้เอง แก้ข้อความในนี้ได้ตรงๆ ไม่ต้องวาดใหม่
+
+### เส้นทางของหนึ่งคำขอ
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as client
+    participant A as api
+    participant D as PostgreSQL
+    participant J as notify job
+    participant M as ผู้ส่งข้อความ
+
+    rect rgb(248,249,250)
+    Note over C,D: อ่านยอด · ไม่มี transaction ไม่มี chain
+    C->>+A: GET /v1/point-balances?pointTypeId&holderId&asOf
+    A->>A: asOf ไม่ส่งมา → ใช้เวลาปัจจุบันของ server
+    A->>+D: f_unexpired_total(pt, kind, holder, as_of)
+    Note right of D: index ix_bucket_live<br/>equality 3 ตัว แล้ว range บน expires_at<br/>INCLUDE amount จึง index-only scan
+    D-->>-A: ยอดที่ยังไม่หมดอายุ
+    A->>+D: f_reserved_total(pt, kind, holder)
+    D-->>-A: ยอดที่ถูกกันไว้
+    A->>+D: SELECT bucket ที่ amount > 0 ORDER BY expires_at
+    D-->>-A: รายการ bucket
+    A->>+D: watermark เทียบ indexer_cursor
+    D-->>-A: asOfBlock และ lagBlocks
+    A->>A: available = max(unexpired - reserved, 0)
+    A-->>-C: { available, reserved, buckets[], freshness }
+    end
+
+    Note over C,D: ถามอดีตหรืออนาคตด้วย query เดียวกัน
+    C->>+A: GET /v1/point-balances?asOf=2026-10-31
+    A->>+D: ฟังก์ชันเดิม · ส่ง as_of คนละค่า
+    D-->>-A: ก้อนที่จะหมดอายุก่อนวันนั้นถูกตัดออกเอง
+    A-->>-C: ยอดของวันนั้น
+    Note right of A: ไม่มี job ไปลดยอด<br/>เวลาเดินเอง คำตอบเปลี่ยนเอง
+
+    Note over C,D: พยากรณ์การหมดอายุ
+    C->>+A: GET /v1/point-balances/expiry-forecast?horizonDays=30
+    A->>+D: f_expiry_forecast(...)
+    D-->>-A: รวมตามวัน เรียงจากใกล้ไปไกล
+    A-->>-C: { totalExpiring, days[] }
+
+    rect rgb(248,249,250)
+    Note over J,M: แจ้งเตือนล่วงหน้า · job รันเป็นรอบ
+    J->>+D: หา bucket ที่ใกล้หมดอายุและยังไม่เคยแจ้งที่ระดับนี้
+    Note right of D: LEFT JOIN expiry_notice<br/>แล้วกรอง n.id IS NULL
+    D-->>-J: รายการ bucket
+    loop แต่ละ bucket
+        J->>+M: ส่งข้อความ
+        M-->>-J: สำเร็จ
+        J->>D: INSERT expiry_notice (bucket_id, threshold_days)
+        alt เคยบันทึกไปแล้ว
+            D-->>J: unique_violation → 409
+            Note right of J: ไม่ใช่ error ที่ต้องแก้<br/>แปลว่า job อีกตัวทำไปแล้ว
+        else bucket หมดอายุไปแล้ว
+            D-->>J: check_violation → 422
+        end
+    end
+    end
+```
+
+### ตารางที่ flow นี้แตะ
+
+```mermaid
+erDiagram
+    MERCHANT   ||--o{ POINT_TYPE : "ออก point"
+    POINT_TYPE ||--|| POINT_TYPE_CHAIN : "ค่าคงที่ของ contract"
+    POINT_TYPE ||--o{ POINT_BALANCE_BUCKET : "ยอดแยกตาม epoch"
+    CUSTOMER   ||--o{ POINT_BALANCE_BUCKET : "ถือยอด"
+    POINT_BALANCE_BUCKET ||--o{ EXPIRY_NOTICE : "แจ้งได้หลายระดับ"
+
+    POINT_TYPE_CHAIN {
+        text point_type_id PK
+        timestamptz genesis_at "จุดเริ่มนับ epoch"
+        int epoch_seconds
+        int validity_epochs
+    }
+    POINT_BALANCE_BUCKET {
+        text id PK
+        text point_type_id UK
+        enum holder_kind UK
+        text holder_id UK
+        int epoch_index UK
+        numeric amount "78,0 · ไม่มีคอลัมน์ยอดคงเหลือ"
+        timestamptz received_at
+        timestamptz expires_at "ต้องหลัง received_at"
+    }
+    RESERVATION {
+        text id PK
+        enum subject_type "POINT_BALANCE"
+        text subject_id "pt|kind|holder"
+        numeric amount "78,0"
+        timestamptz released_at "null = ยังกันอยู่"
+    }
+    EXPIRY_NOTICE {
+        text id PK
+        text bucket_id UK "FK"
+        int threshold_days UK "30 7 1 เท่านั้น"
+        text channel "PUSH EMAIL SMS"
+        timestamptz notified_at
+    }
+    PROJECTION_WATERMARK {
+        boolean id PK "มีได้แถวเดียว"
+        bigint last_block "ถอยหลังไม่ได้"
+        timestamptz last_block_at
+    }
+    INDEXER_CURSOR {
+        bytea contract_address PK
+        bigint last_block "ใช้คำนวณ lag"
+    }
+```
+
+### วงจรชีวิตของสิ่งที่ feature นี้ดูแล
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    state "ใช้ได้" as LIVE
+    state "เตือนแล้ว 30 วัน" as N30
+    state "เตือนแล้ว 7 วัน" as N7
+    state "เตือนแล้ว 1 วัน" as N1
+    state "หมดอายุ" as GONE
+
+    [*] --> LIVE : projector เขียน bucket
+    LIVE --> N30 : เหลือ 30 วัน · job บันทึก notice
+    N30 --> N7 : เหลือ 7 วัน
+    N7 --> N1 : เหลือ 1 วัน
+    LIVE --> GONE : now() เกิน expires_at
+    N30 --> GONE
+    N7 --> GONE
+    N1 --> GONE
+    GONE --> [*]
+    note right of GONE
+        ไม่มีใครเปลี่ยนสถานะนี้
+        ไม่มี event ไม่มี cron
+        เวลาเดินผ่าน expires_at แล้ว
+        query ก็เลิกนับก้อนนี้เอง
+    end note
+    note right of N7
+        uq_notice (bucket_id, threshold_days)
+        ทำให้แจ้งซ้ำระดับเดิมเป็นไปไม่ได้
+        job รันซ้ำกี่รอบลูกค้าก็ได้ข้อความเดียว
+    end note
+```
+
 ## หลักเดียวที่ทั้งชุดตั้งอยู่บน · ทุก query รับ as_of
 
 ```sql

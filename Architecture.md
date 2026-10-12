@@ -10,6 +10,39 @@
 
 `api` ไม่เคยแตะ chain และ `worker` ไม่เคยรับ request จากภายนอก · ข้อนี้คือ `L2` และเป็นเหตุผลที่ระบบนี้ทดสอบได้
 
+## ภาพรวมการไหลของงาน
+
+```mermaid
+flowchart LR
+    C["client"]
+    subgraph api["api · รับงาน"]
+      A1["ตรวจ Idempotency-Key<br/>สเตตเมนต์แรก · R1"]
+      A2["ตรวจกฎด้วย trigger<br/>ไม่ใช่ guard ในโค้ด"]
+      A3["เขียน operation<br/>operation_step · outbox"]
+    end
+    subgraph db["PostgreSQL · แหล่งความจริง"]
+      DB[("49 ตาราง<br/>60 trigger · 81 ฟังก์ชัน")]
+    end
+    subgraph worker["worker · ทำงานบน chain"]
+      W1["หยิบจาก outbox<br/>SKIP LOCKED + lease"]
+      W2["ขอ nonce<br/>uq_signer_nonce"]
+      W3["เซ็นที่ KMS<br/>ไม่เคยถือ key · L6"]
+      W4["เขียน raw_tx แล้ว COMMIT<br/>ck_rawtx_before_broadcast · R2"]
+      W5["broadcast"]
+    end
+    N(["EVM chain"])
+    subgraph idx["indexer + projector · อ่านผลกลับ"]
+      I1["อ่าน log ตามช่วงบล็อก"]
+      I2["เขียน chain_event<br/>ขยับ cursor ใน tx เดียว · L8"]
+      I3["projector เขียน projection<br/>CONFIRMED แล้ว FINALIZED"]
+    end
+    C -->|"POST /v1/..."| A1 --> A2 --> A3 --> DB
+    A3 -.->|"201 หรือ 202 + operationId"| C
+    DB --> W1 --> W2 --> W3 --> W4 --> W5 --> N
+    N --> I1 --> I2 --> I3 --> DB
+    DB -.->|"GET /v1/operations/{id}"| C
+```
+
 ## ข้อที่ล็อกแล้ว ไม่เปิดถกใหม่ระหว่างทาง
 
 ### `L2` · Separation of Concerns
@@ -44,7 +77,33 @@ idempotency fingerprint ห้ามใช้ salt secret หรือ HMAC · �
 
 indexer รัน instance เดียว บังคับด้วย lease กับ advisory lock · cursor ขยับใน transaction เดียวกับ chain_event ตรวจตอน COMMIT ด้วย trg_event_within_cursor
 
-## เส้นทางของหนึ่งคำขอ
+## สถานะของ operation
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> PENDING : api รับงานและ COMMIT
+    PENDING --> SUBMITTED : worker broadcast สำเร็จ
+    SUBMITTED --> CONFIRMED : indexer เห็น event
+    CONFIRMED --> FINALIZED : ผ่าน N บล็อก
+    CONFIRMED --> ORPHANED : reorg · สายโซ่เปลี่ยน
+    ORPHANED --> SUBMITTED : ยิงใหม่บนสายโซ่ใหม่
+    SUBMITTED --> CHAIN_REVERTED : tx revert บน chain
+    PENDING --> MANUAL_REVIEW : ขัดกันจนตัดสินเองไม่ได้
+    CONFIRMED --> MANUAL_REVIEW : reorg ลึกเกินเพดาน
+    MANUAL_REVIEW --> SUBMITTED : คนปลดล็อก
+    FINALIZED --> [*]
+    CHAIN_REVERTED --> [*]
+    note right of ORPHANED
+        status ไม่เดินหน้าทางเดียว
+        client ต้องเทียบด้วย eventSeq
+        ซึ่งเพิ่มขึ้นเสมอและไม่ขาดช่วง
+    end note
+```
+
+สิบสถานะนี้ใช้ร่วมกันทุก feature · ตารางเส้นทางสถานะทั้ง 42 คู่ถูกตรวจไว้แล้วใน FEAT-13
+
+## เส้นทางของหนึ่งคำขอ แบบละเอียด
 
 ```
 client

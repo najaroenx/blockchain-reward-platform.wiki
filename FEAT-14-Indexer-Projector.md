@@ -35,6 +35,239 @@ pack นี้เป็นฝั่งตรงข้ามของทุก pa
 **36** ข้อรับประกันที่ผ่าน · **0** ไม่ผ่าน · **13** ตารางที่รันจริง · **24** index · **5** trigger · **11** ฟังก์ชัน
 
 
+## แผนภาพ
+
+เขียนด้วย Mermaid · GitHub เรนเดอร์ให้เอง แก้ข้อความในนี้ได้ตรงๆ ไม่ต้องวาดใหม่
+
+### เส้นทางของหนึ่งคำขอ
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Idx as indexer
+    participant Rpc as chain node
+    participant Db as postgres
+    participant Api as api
+
+    Note over Idx,Api: pack นี้เป็นฝั่งตรงข้ามของทุก pack ก่อนหน้า<br/>pack อื่นยิง tx ออกไป · pack นี้อ่านผลที่กลับมา
+
+    rect rgb(238,244,252)
+        Note over Idx,Db: L8 ข้อแรก · instance เดียว · สองชั้น
+        Idx->>Db: pg_try_advisory_lock
+        Note right of Db: กันสอง process ที่ยังมีชีวิต<br/>หายเองเมื่อ connection ตาย
+        Idx->>Db: UPDATE lease_owner · lease_until
+        Note right of Db: กัน process ที่ยังไม่ตายแต่หยุดตอบสนอง<br/>ซึ่ง advisory lock ดักไม่ได้<br/>trg_cursor_needs_lease บังคับ
+    end
+
+    Idx->>Rpc: eth_blockNumber
+    Idx->>Rpc: eth_getBlockByNumber (cursor บวกหนึ่ง)
+
+    alt parent_hash ตรงกับ tip ที่เรามี
+        Idx->>Rpc: eth_getLogs ช่วงบล็อกนั้น
+
+        rect rgb(238,248,240)
+            Note over Idx,Db: L8 ข้อสอง · transaction เดียว
+            Idx->>Db: INSERT raw_block
+            Note right of Db: trg_block_links_to_parent<br/>สายโซ่ที่ขาดเก็บไม่ได้เลย
+            Idx->>Db: INSERT chain_event (ON CONFLICT DO NOTHING)
+            Note right of Db: UNIQUE tx_hash กับ log_index<br/>อ่านช่วงเดิมซ้ำปลอดภัย
+            Idx->>Db: UPDATE cursor
+            Idx->>Db: COMMIT
+            Note right of Db: trg_event_within_cursor ตรวจตอนนี้<br/>มี event เกิน cursor = COMMIT ล้ม
+        end
+
+        Idx->>Db: f_apply_pending()
+        Note right of Db: เรียงตาม block_number แล้ว log_index<br/>สลับลำดับอาจทำให้ยอดติดลบกลางทาง
+
+        Idx->>Db: f_mark_finalized()
+        Note right of Db: บล็อกที่ลึกกว่า N ถือว่าจบ<br/>แล้ว orphan ไม่ได้อีก
+
+    else parent_hash ไม่ตรง · RFD 5
+        Note over Idx,Rpc: เทียบ hash ไม่ใช่นับความลึก<br/>สายที่ยาวกว่าอาจเป็นสายอื่น
+        loop เดินย้อนหาจุดแยก
+            Idx->>Rpc: eth_getBlockByNumber (n)
+            Idx->>Db: SELECT block_hash ที่ความสูง n
+            Note right of Idx: hash ตรงกัน = เจอจุดแยก
+        end
+
+        Idx->>Db: f_handle_reorg(fork_block)
+
+        alt ลึกไม่เกิน N และไม่กิน event ที่ final
+            Note right of Db: ROLLED_BACK
+            Db->>Db: orphan chain_event และ raw_block ตั้งแต่ fork
+            Db->>Db: ถอย cursor ไป fork ลบหนึ่ง
+            Db->>Db: f_replay_projections()
+            Note right of Db: ไม่ย้อนทีละ event · orphan แล้ว replay ใหม่<br/>CouponRedeemed ลบแถว ย้อนตรงๆ ไม่ได้<br/>ช้ากว่า แต่ถูกเสมอ และไม่มีโค้ดเส้นที่สอง
+        else ลึกเกิน N หรือกิน event ที่ final
+            Note right of Db: MANUAL_REVIEW<br/>ไม่แตะอะไรเลย ไม่ orphan ไม่ถอย cursor<br/>trg_final_not_orphanable กันไว้อีกชั้น
+        end
+    end
+
+    Note over Idx,Api: ---- RFD 6 §3.2 · สั่งสร้าง projection ใหม่ ----
+
+    Api->>Db: f_replay_projections()
+    Db->>Db: DELETE coupon_holding · point_balance
+    Db->>Db: UPDATE coupon_code SET state ISSUED
+    Note right of Db: state ก็เป็น projection · พลาดได้ง่าย<br/>เพราะตารางนี้ไม่ได้ชื่อว่าเป็น projection
+    Db->>Db: UPDATE chain_event SET applied_at NULL
+    Db->>Db: f_apply_pending ทั้งหมด
+    Note right of Db: ไม่แตะ Group E · reorg_log คงอยู่<br/>ลบแล้ว replay ไม่ได้เพราะ chain ไม่เคยบอก
+
+    Api-->>Api: เทียบกับ snapshot · ต้องเหมือนเดิมเป๊ะทุกคอลัมน์
+```
+
+### ตารางที่ flow นี้แตะ
+
+```mermaid
+erDiagram
+    merchant ||--o{ point_type : "ออก"
+    merchant ||--o{ coupon_type : "ออก"
+    coupon_type ||--o{ coupon_code : "มีใบ"
+
+    raw_block ||--o{ chain_event : "log ในบล็อกนี้"
+    operation ||--o{ chain_event : "งานที่ตรงกัน"
+
+    coupon_code ||--o| coupon_holding : "ใครถืออยู่"
+    point_type ||--o{ point_balance : "ยอดของใคร"
+
+    merchant {
+        text id PK
+        merchant_status status
+    }
+
+    customer {
+        text id PK
+    }
+
+    point_type {
+        text id PK
+        text merchant_id FK
+    }
+
+    coupon_type {
+        text id PK
+        text merchant_id FK
+    }
+
+    coupon_code {
+        text id PK
+        bytea code_ref "UNIQUE · chain รู้จักด้วยค่านี้"
+        coupon_code_state state "เป็น projection ด้วย · ต้อง replay ได้"
+    }
+
+    finality_config {
+        text id PK
+        integer depth_blocks "ค่า N · คำถามที่ RFD 1 ค้างไว้"
+        timestamptz effective_from "UNIQUE · f_finality_depth ตอบตามเวลา"
+    }
+
+    indexer_cursor {
+        text id PK "CHECK เท่ากับ main · แถวเดียวเท่านั้น"
+        bigint last_block "ขยับได้เฉพาะคนถือ lease"
+        bytea last_block_hash "ใช้เทียบ parent ของบล็อกถัดไป"
+        text lease_owner "กัน process ที่แฮงค์"
+        timestamptz lease_until
+    }
+
+    raw_block {
+        bytea block_hash PK "ตัวตนของบล็อกคือ hash ไม่ใช่ความสูง"
+        bigint block_number "UNIQUE เฉพาะที่ยังไม่ orphan"
+        bytea parent_hash "ต้องตรงกับบล็อกก่อนหน้า ไม่งั้นคือ reorg"
+        timestamptz timestamp "ที่มาของ as_of_time ใน projection"
+        timestamptz orphaned_at "สายที่แพ้ยังเก็บไว้ ไม่ลบทิ้ง"
+    }
+
+    chain_event {
+        text id PK
+        bigint block_number "ห้ามเกิน cursor ตอน COMMIT"
+        bytea block_hash FK
+        bytea tx_hash "UNIQUE กับ log_index"
+        integer log_index
+        bytea data "ของจริงจาก chain"
+        jsonb args "แคชของการถอดรหัส · สร้างใหม่ได้"
+        chain_event_name event_name "รู้จักชนิดต้องมี args"
+        timestamptz applied_at "orphan แล้วต้องเป็น NULL"
+        timestamptz orphaned_at
+        timestamptz finalized_at "ตั้งแล้ว orphan ไม่ได้อีก"
+    }
+
+    coupon_holding {
+        text coupon_code_id PK
+        holder_kind holder_kind
+        text holder_id
+        bigint as_of_block
+        timestamptz as_of_time "มาจาก block_timestamp ห้ามจาก now()"
+    }
+
+    point_balance {
+        text point_type_id PK
+        holder_kind holder_kind PK
+        text holder_id PK
+        numeric amount "78 0 · ติดลบไม่ได้"
+        bigint as_of_block
+    }
+
+    reorg_log {
+        text id PK
+        bigint fork_block
+        bigint old_tip
+        integer depth "ต้องเท่ากับ old_tip ลบ fork บวกหนึ่ง"
+        integer finality_depth "N ตอนที่เกิด"
+        reorg_outcome outcome "ต้องตรงกับความลึกจริง เลือกเองไม่ได้"
+        text note
+    }
+
+    operation {
+        text id PK
+        operation_kind kind
+        operation_status status
+    }
+```
+
+### วงจรชีวิตของสิ่งที่ feature นี้ดูแล
+
+```mermaid
+stateDiagram-v2
+    direction TB
+
+    [*] --> อ่านมาแล้ว : INSERT chain_event พร้อมขยับ cursor
+
+    note right of อ่านมาแล้ว
+        applied_at NULL
+        อยู่ในคิวของ projector
+        เรียงตาม block_number แล้ว log_index
+    end note
+
+    อ่านมาแล้ว --> apply_แล้ว : f_apply_event สำเร็จ
+    อ่านมาแล้ว --> หลุดจากสาย : reorg ก่อนที่จะ apply
+
+    apply_แล้ว --> final : ลึกกว่า N บล็อกจาก tip
+    apply_แล้ว --> หลุดจากสาย : reorg · ล้าง applied_at ก่อน orphan
+
+    note right of apply_แล้ว
+        projection เปลี่ยนแล้ว
+        แต่ยังย้อนได้ด้วยการ orphan แล้ว replay
+    end note
+
+    note left of final
+        orphan ไม่ได้อีก
+        trg_final_not_orphanable ปฏิเสธ
+        reorg ที่กินช่วงนี้ไป MANUAL_REVIEW
+        ถ้า event ที่บอกว่าจบแล้วยังหลุดได้
+        ค่า N ก็ไม่มีความหมาย
+    end note
+
+    note left of หลุดจากสาย
+        orphaned_at มีค่า
+        applied_at ต้องเป็น NULL
+        ck_orphan_not_applied บังคับ
+        ไม่ลบแถว · เก็บไว้เป็นประวัติ
+    end note
+
+    final --> [*]
+    หลุดจากสาย --> [*]
+```
+
 ## สามข้อที่ pack นี้ต้องทำให้เป็นจริง
 
 | ข้อ | กลไก | ทดสอบ |

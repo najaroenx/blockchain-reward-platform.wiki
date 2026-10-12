@@ -3,6 +3,7 @@
 - [สถาปัตยกรรม](Architecture)
 - [กลไกที่ใช้ซ้ำ](Shared-Mechanisms)
 - [ข้อเท็จจริงระบบเดิม](Legacy-Facts)
+- [สารบัญแผนภาพ](Diagrams)
 - [อภิธานศัพท์](Glossary)
 
 ### แผนงาน

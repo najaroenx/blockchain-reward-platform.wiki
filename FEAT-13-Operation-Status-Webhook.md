@@ -35,6 +35,236 @@ pack นี้คือตัวที่ **อ่าน** มันแล้ว
 **41** ข้อรับประกันที่ผ่าน · **0** ไม่ผ่าน · **10** ตารางที่รันจริง · **26** index · **9** trigger · **10** ฟังก์ชัน
 
 
+## แผนภาพ
+
+เขียนด้วย Mermaid · GitHub เรนเดอร์ให้เอง แก้ข้อความในนี้ได้ตรงๆ ไม่ต้องวาดใหม่
+
+### เส้นทางของหนึ่งคำขอ
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Shop as ร้าน
+    participant Api as api
+    participant Db as postgres
+    participant Idx as indexer
+    participant Wrk as webhook worker
+    participant Hook as ปลายทางของร้าน
+
+    Note over Shop,Hook: สองทางที่ร้านรู้สถานะ · ดึง และ ส่ง
+
+    rect rgb(238,244,252)
+        Note over Shop,Db: ทางที่หนึ่ง · ดึง
+        Shop->>Api: GET /v1/operations/op_x<br/>If-None-Match
+        Api->>Db: อ่าน operation + steps + events
+        Note right of Db: สถานะอ่านจาก event แถวสุดท้าย<br/>ไม่ใช่จากช่อง operation.status<br/>สองค่านี้ตรงกันอยู่แล้วแต่อ่านจาก event<br/>ทำให้ API กับสิ่งที่ client ควรเชื่อเป็นอันเดียวกัน
+        Api-->>Shop: 200 + ETag + Retry-After<br/>หรือ 304 ถ้า seq ไม่เปลี่ยน
+    end
+
+    Note over Shop,Hook: ---- สถานะเปลี่ยนจริง ----
+
+    Idx->>Db: advance(op_x, SUBMITTED)
+
+    rect rgb(252,240,238)
+        Note over Idx,Db: ทุกการเปลี่ยนสถานะเขียนสองที่ใน transaction เดียว
+        Idx->>Db: UPDATE operation SET status
+        Idx->>Db: INSERT operation_event (seq, from, to)
+        Note right of Db: trg_opevent_chain_intact<br/>seq ต้องต่อจากแถวก่อนพอดี<br/>from_status ต้องตรงกับ to_status แถวก่อน<br/><br/>trg_status_has_event ตอน COMMIT<br/>เปลี่ยนสถานะโดยไม่เขียน event = COMMIT ล้ม
+    end
+
+    rect rgb(252,246,232)
+        Note over Idx,Db: ตั้งคิวส่งให้ทุก endpoint ที่สนใจ
+        Idx->>Db: INSERT webhook_delivery<br/>payload + signature + signed_at
+        Note right of Db: เซ็นตอนนี้ เก็บทั้ง body และลายเซ็น<br/>trg_delivery_terminal_immutable ไม่ยอมให้แก้ทีหลัง<br/><br/>trg_delivery_event_exists<br/>ส่งเรื่องที่ไม่ได้เกิดขึ้นไม่ได้
+    end
+
+    Note over Shop,Hook: ---- ทางที่สอง · ส่ง ----
+
+    Wrk->>Db: claim · FOR UPDATE SKIP LOCKED<br/>WHERE PENDING AND next_attempt_at <= now()
+    Note right of Db: trg_delivery_order_gate<br/>ลำดับก่อนหน้าต้องจบ (SENT หรือ DEAD)<br/>worker ไม่ต้องเรียงเอง และเรียงผิดไม่ได้
+
+    Wrk->>Hook: POST url<br/>X-Signature sha256 ของ signedAt จุด body
+
+    alt ร้านตอบ 2xx
+        Hook-->>Wrk: 200
+        Wrk->>Db: INSERT attempt (response_status 200)
+        Wrk->>Db: UPDATE delivery SENT
+        Note right of Db: trg_attempt_count_matches ตอน COMMIT<br/>attempt ต้องตรงกับจำนวนแถวจริง
+    else ร้านตอบ 5xx หรือไม่ตอบ
+        Hook-->>Wrk: 500 หรือ timeout
+        Wrk->>Db: INSERT attempt (response_status 500 หรือ error_note)
+        Note right of Db: ck_attempt_outcome<br/>ต้องมีคำตอบหรือ error อย่างใดอย่างหนึ่ง<br/>ไม่ใช่ทั้งสอง และไม่ใช่ไม่มีเลย
+
+        alt ยังไม่ครบ max_attempts
+            Wrk->>Db: UPDATE PENDING · next_attempt_at = now + f_backoff(n)
+            Note right of Db: 1 → 1 นาที · 6 → 32 นาที · เพดาน 60
+        else ครบแล้ว
+            Wrk->>Db: UPDATE DEAD
+            Note right of Db: ไม่บล็อกลำดับถัดไป<br/>รับไม่ได้ครั้งหนึ่ง ไม่ควรแปลว่าไม่ได้รับอะไรอีกตลอดกาล
+        end
+    end
+
+    Note over Shop,Hook: ---- ร้านมาดูว่าทำไมไม่ได้รับ ----
+
+    Shop->>Api: GET /v1/webhook-endpoints/ep_1/deliveries
+    Api->>Db: อ่าน delivery + attempts
+    Note right of Db: Group E · เก็บคำตอบที่ร้านตอบกลับมาจริง<br/>เวลาที่ใช้ · error ที่เจอ<br/>chain ไม่รู้เรื่องพวกนี้ และจะไม่มีวันรู้
+    Api-->>Shop: 200 ประวัติการยิงทุกครั้ง
+
+    Shop->>Api: POST /v1/webhook-deliveries/wd_x/replay
+    Note right of Api: สร้างแถวใหม่ · ไม่ปลุกแถวเดิม<br/>แถวเดิมเป็นหลักฐาน แก้ย้อนหลังได้ก็เลิกเป็นหลักฐาน
+    Api->>Db: INSERT webhook_delivery (delivery_seq ถัดไป)
+    Api-->>Shop: 202
+```
+
+### ตารางที่ flow นี้แตะ
+
+```mermaid
+erDiagram
+    merchant ||--o{ webhook_endpoint : "ลงทะเบียนไว้"
+    webhook_endpoint ||--o{ webhook_delivery : "คิวของปลายทางนี้"
+    operation ||--o{ webhook_delivery : "เรื่องที่ส่ง"
+    webhook_delivery ||--o{ webhook_delivery_attempt : "ยิงกี่ครั้ง"
+
+    operation ||--o{ operation_event : "ประวัติ · ต่อเนื่องไม่ขาดช่วง"
+    operation ||--o{ operation_step : "ขั้นของงาน"
+    operation ||--o{ outbox : "commit พร้อมกัน"
+    operation ||--o| idempotency_key : "คำตอบที่เก็บไว้"
+    operation ||--o{ chain_event : "event ที่ตรงกัน"
+
+    merchant {
+        text id PK
+        merchant_status status
+    }
+
+    operation {
+        text id PK
+        text actor_scope "ใช้กรองว่าใครเห็นงานไหน"
+        operation_kind kind
+        operation_status status "ไม่ monotonic · reorg ทำให้ถอยได้"
+        text error_note
+        timestamptz finalized_at
+    }
+
+    operation_event {
+        text id PK
+        text operation_id FK
+        integer seq "UNIQUE กับ operation_id · เพิ่มเสมอ ไม่ขาดช่วง"
+        operation_status from_status "NULL ได้ที่ seq 1 เท่านั้น"
+        operation_status to_status "ต้องตรงกับ from_status ของแถวถัดไป"
+        actor_type actor
+        bytea tx_hash
+    }
+
+    operation_step {
+        text id PK
+        integer step_index "UNIQUE กับ operation_id"
+        text name
+        step_status status
+        bytea tx_hash "UNIQUE"
+    }
+
+    webhook_endpoint {
+        text id PK
+        text merchant_id FK
+        text url "https เท่านั้น"
+        text secret_ref "kms:// เท่านั้น · ไม่เก็บค่าความลับ"
+        text_array event_types "cardinality มากกว่าศูนย์ · ไม่ใช่ array_length"
+        endpoint_status status
+        integer max_attempts "1 ถึง 12"
+    }
+
+    webhook_delivery {
+        text id PK
+        text endpoint_id FK
+        text operation_id FK
+        integer event_seq "UNIQUE กับ endpoint และ operation"
+        integer delivery_seq "ลำดับในคิว · ส่งเรียงตามนี้"
+        text event_type
+        jsonb payload "เซ็นแล้วแก้ไม่ได้"
+        text signature "HMAC ของ signedAt จุด body"
+        timestamptz signed_at
+        delivery_status status "SENT และ DEAD แก้ไม่ได้"
+        integer attempt "ต้องตรงกับจำนวนแถว attempt"
+        timestamptz next_attempt_at "f_backoff ทวีคูณ"
+        timestamptz claimed_at "IN_FLIGHT ต้องมีค่า"
+    }
+
+    webhook_delivery_attempt {
+        text id PK
+        text delivery_id FK
+        integer attempt "UNIQUE กับ delivery_id"
+        timestamptz started_at
+        timestamptz finished_at "ไม่ก่อน started_at"
+        integer response_status "มีอย่างใดอย่างหนึ่งกับ error_note"
+        text response_body
+        text error_note "ไม่มีทั้งสอง หรือมีทั้งสอง ถูกปฏิเสธ"
+    }
+
+    idempotency_key {
+        text id PK
+        text scope "UNIQUE กับ key"
+        bytea fingerprint "hash ตรงๆ · ห้าม HMAC (IK-23)"
+        jsonb response_body
+    }
+
+    outbox {
+        text id PK
+        text topic "ลงท้าย .vN"
+        timestamptz sent_at
+    }
+
+    chain_event {
+        text id PK
+        bytea tx_hash "UNIQUE กับ log_index"
+        integer log_index
+        timestamptz orphaned_at "reorg เขียนที่นี่"
+    }
+```
+
+### วงจรชีวิตของสิ่งที่ feature นี้ดูแล
+
+```mermaid
+stateDiagram-v2
+    direction TB
+
+    [*] --> PENDING : รับคำขอ · event seq 1
+
+    PENDING --> SUBMITTED : ยิง tx ออกไป
+    PENDING --> MANUAL_REVIEW : มีอะไรผิดก่อนยิง
+
+    SUBMITTED --> CONFIRMED : เข้าบล็อกแล้ว
+    SUBMITTED --> CHAIN_REVERTED : tx revert
+    SUBMITTED --> ORPHANED : reorg · tx หลุดจาก chain
+    SUBMITTED --> MANUAL_REVIEW
+
+    CONFIRMED --> FINALIZED : ลึกพอที่จะถือว่าจบ
+    CONFIRMED --> ORPHANED : reorg · บล็อกที่เคยเห็นหายไป
+    CONFIRMED --> MANUAL_REVIEW
+
+    ORPHANED --> SUBMITTED : ยิงใหม่
+    ORPHANED --> MANUAL_REVIEW
+
+    MANUAL_REVIEW --> SUBMITTED : คนสั่งให้ลองใหม่
+    MANUAL_REVIEW --> CHAIN_REVERTED : คนสั่งให้ยกเลิก
+    MANUAL_REVIEW --> FINALIZED : คนยืนยันว่าสำเร็จ
+
+    note right of ORPHANED
+        CONFIRMED มาที่นี่ได้
+        ดูเหมือนถอยหลัง แต่ถูกต้อง
+        status จึงไม่ monotonic
+        client ต้องเทียบ seq ไม่ใช่ status
+    end note
+
+    note left of FINALIZED
+        ปลายทาง · เลิก poll
+        terminal ใน API เป็น true
+    end note
+
+    FINALIZED --> [*]
+    CHAIN_REVERTED --> [*]
+```
+
 ## RFD 6 ค้างไว้ · pack นี้ตัดสิน
 
 `RFD 6 §3.2` ตั้งกฎของ Group D ว่า *ลบทิ้งทั้งตาราง แล้ว replay `chain_event`

@@ -24,6 +24,168 @@ pack04/
 **17** ข้อรับประกันที่ผ่าน · **0** ไม่ผ่าน · **12** ตารางที่รันจริง · **26** index · **2** trigger · **2** ฟังก์ชัน
 
 
+## แผนภาพ
+
+เขียนด้วย Mermaid · GitHub เรนเดอร์ให้เอง แก้ข้อความในนี้ได้ตรงๆ ไม่ต้องวาดใหม่
+
+### เส้นทางของหนึ่งคำขอ
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as client
+    participant A as api
+    participant D as PostgreSQL
+    participant W as worker
+    participant N as chain
+    participant I as indexer
+    participant P as projector
+
+    rect rgb(248,249,250)
+    Note over C,D: ADMIT · api · transaction เดียว ไม่มี external call
+    C->>+A: POST /v1/point-types · Idempotency-Key · { name, symbol, decimals }
+    A->>A: validate · symbol ตัวใหญ่ 2-11 · decimals 0-30
+    A->>+D: BEGIN
+    A->>D: INSERT idempotency_key ON CONFLICT DO NOTHING
+    alt 0 rows · เคยเห็น key นี้
+        D-->>A: แถวเดิม → 409 หรือ replay
+    else 1 row · ครั้งแรก
+        A->>D: INSERT point_type · status REQUESTED
+        Note right of D: trigger เช็คว่าร้าน ACTIVE<br/>ไม่ใช่แค่ guard ใน api
+        Note right of D: uq_point_symbol · uq_point_name<br/>ชนตรงนี้ → 409 ไม่ต้อง SELECT ก่อน
+        A->>D: INSERT operation POINT_TYPE_CREATE · PENDING
+        A->>D: INSERT operation_step 1 createPointToken
+        A->>D: INSERT outbox · point.type.create.v1
+        A->>D: UPDATE idempotency_key SET response 202
+        D-->>-A: COMMIT
+    end
+    end
+    A-->>-C: 202 { pointTypeId, status REQUESTED, operationId }
+    Note over C,A: ชื่อและ symbol ถูกจองแล้ว แม้ chain ยังไม่ทำอะไร
+
+    Note over W,N: DEPLOY · worker · หนึ่ง tx
+    W->>+D: claim outbox WHERE sent_at IS NULL FOR UPDATE SKIP LOCKED
+    D-->>-W: operation
+    W->>D: SELECT next_nonce FROM signer FOR UPDATE
+    W->>W: build raw_tx · factory.createPointToken(name, symbol, decimals)
+    W->>D: UPDATE step 1 SET raw_tx nonce · COMMIT ก่อน broadcast
+    W->>+N: eth_sendRawTransaction
+    N-->>-W: tx_hash
+    W->>D: UPDATE step 1 → SUBMITTED
+
+    Note over I,N: OBSERVE · indexer · instance เดียว
+    I->>+N: eth_getLogs fromBlock = cursor
+    N-->>-I: PointTokenCreated · address, genesis, epoch
+    I->>D: INSERT chain_event ON CONFLICT (tx_hash, log_index) DO NOTHING
+    I->>D: UPDATE indexer_cursor · transaction เดียวกัน
+
+    Note over P,D: PROJECT · เขียนสองตารางคนละความหมาย
+    P->>+D: chain_event WHERE applied_at IS NULL
+    D-->>-P: event
+    alt step FINALIZED · ผ่าน N block และ block_hash ยังอยู่
+        P->>D: INSERT point_type_chain · address, genesis_at, epoch_seconds
+        Note right of D: ค่าทั้งหมด derive จาก event<br/>ห้ามอ่านจาก point_type มาใส่
+        P->>D: UPDATE point_type → LIVE · live_at
+        P->>D: operation → FINALIZED
+    else deploy ล้ม
+        P->>D: UPDATE point_type → FAILED
+        Note right of D: partial index ปล่อยชื่อคืน<br/>ร้านใช้ชื่อเดิมสร้างใหม่ได้
+        P->>D: operation → CHAIN_REVERTED
+    end
+
+    C->>+A: GET /v1/point-types/id
+    A->>D: SELECT point_type LEFT JOIN point_type_chain
+    A-->>-C: { status LIVE, chain: { contractAddress, genesisAt, epochSeconds } }
+```
+
+### ตารางที่ flow นี้แตะ
+
+```mermaid
+erDiagram
+    MERCHANT        ||--o{ POINT_TYPE : "ออก point ของตัวเอง"
+    POINT_TYPE      ||--o| POINT_TYPE_CHAIN : "มีได้เมื่อ deploy เสร็จ"
+    IDEMPOTENCY_KEY ||--o| OPERATION : "ชี้ไปที่"
+    OPERATION       ||--|| OPERATION_STEP : "หนึ่ง tx"
+    OPERATION       ||--|| OUTBOX : "ปลุก worker"
+    OPERATION       ||--o{ OPERATION_EVENT : "ทุกการเปลี่ยน"
+    SIGNER          ||--o{ OPERATION_STEP : "เซ็นให้"
+    CHAIN_EVENT     ||--o| OPERATION_STEP : "จับคู่ด้วย tx_hash"
+
+    POINT_TYPE {
+        text id PK
+        text merchant_id FK
+        text name UK "ซ้ำในร้านไม่ได้ ถ้ายังไม่ FAILED"
+        text symbol UK "ตัวใหญ่ 2-11 ตัว"
+        smallint decimals "0-30 · ใช้ตอนแสดงผล"
+        enum status "REQUESTED LIVE FAILED RETIRED"
+        timestamptz live_at
+    }
+    POINT_TYPE_CHAIN {
+        text point_type_id PK
+        bytea contract_address UK "แก้ไม่ได้หลังเขียน"
+        bigint deployed_block
+        bytea deployed_tx_hash
+        timestamptz genesis_at "จุดเริ่มนับ epoch"
+        int epoch_seconds "ความยาวหนึ่ง epoch"
+        int validity_epochs "ใช้ได้กี่ epoch"
+    }
+    OPERATION {
+        text id PK
+        text actor_scope "merchant:mch_xxx"
+        enum kind "POINT_TYPE_CREATE"
+        enum status "PENDING..FINALIZED"
+        text subject_id UK "point_type_id · กันสั่งซ้อน"
+    }
+    OPERATION_STEP {
+        text id PK
+        text operation_id FK
+        int step_index "1 createPointToken"
+        bytea signer_address FK
+        bigint nonce UK
+        bytea raw_tx "COMMIT ก่อน broadcast"
+        bytea tx_hash UK
+    }
+    OUTBOX {
+        text id PK
+        text operation_id FK
+        text topic "point.type.create.v1"
+        timestamptz sent_at "null = ยังไม่มีใครหยิบ"
+    }
+    CHAIN_EVENT {
+        text id PK
+        bytea tx_hash UK
+        int log_index UK
+        bytea block_hash
+        timestamptz applied_at
+    }
+```
+
+### วงจรชีวิตของสิ่งที่ feature นี้ดูแล
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> REQUESTED : COMMIT ของ ADMIT สำเร็จ · คืน 202
+    REQUESTED --> LIVE : deploy FINALIZED · มีแถวใน point_type_chain
+    REQUESTED --> FAILED : deploy ล้ม หรือ MANUAL_REVIEW
+    FAILED --> [*]
+    LIVE --> RETIRED : ร้านเลิกใช้
+    RETIRED --> [*]
+    note right of REQUESTED
+        ชื่อและ symbol ถูกจองแล้ว
+        แต่ยังออก point ไม่ได้
+        ยังไม่มี contract address
+    end note
+    note right of FAILED
+        partial unique index ปล่อยชื่อคืน
+        ร้านใช้ชื่อเดิมสร้างใหม่ได้
+    end note
+    note right of RETIRED
+        ยอดที่ลูกค้าถืออยู่ไม่หาย
+        แค่ออกเพิ่มไม่ได้
+    end note
+```
+
 ## การตัดสินใจหลัก · แยกเป็นสองตาราง
 
 | ตาราง | ค่ามาจากไหน | เขียนโดย | ลบทิ้งแล้ว replay ได้ไหม |

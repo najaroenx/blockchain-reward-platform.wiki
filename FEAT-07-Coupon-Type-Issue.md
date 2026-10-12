@@ -24,6 +24,177 @@ pack07/
 **23** ข้อรับประกันที่ผ่าน · **0** ไม่ผ่าน · **12** ตารางที่รันจริง · **28** index · **4** trigger · **4** ฟังก์ชัน
 
 
+## แผนภาพ
+
+เขียนด้วย Mermaid · GitHub เรนเดอร์ให้เอง แก้ข้อความในนี้ได้ตรงๆ ไม่ต้องวาดใหม่
+
+### เส้นทางของหนึ่งคำขอ
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as client
+    participant A as api
+    participant D as PostgreSQL
+    participant W as worker
+    participant N as chain
+    participant P as projector
+
+    rect rgb(248,249,250)
+    Note over C,D: สร้างประเภทคูปอง
+    C->>+A: POST /v1/coupon-types · { name, faceValue, totalSupply, expiresAt }
+    A->>+D: BEGIN
+    A->>D: INSERT idempotency_key ON CONFLICT DO NOTHING
+    A->>D: INSERT coupon_type · status REQUESTED
+    Note right of D: trigger เช็คว่าร้าน ACTIVE<br/>uq_coupon_type_name ชนแล้ว 409
+    A->>D: INSERT operation COUPON_TYPE_CREATE + step + outbox
+    D-->>-A: COMMIT
+    A-->>-C: 202 { couponTypeId, status REQUESTED }
+    end
+
+    W->>+N: factory.createCouponType(faceValue, totalSupply, expiresAt)
+    N-->>-W: tx_hash
+    P->>D: INSERT coupon_type_chain · UPDATE coupon_type → LIVE
+
+    rect rgb(248,249,250)
+    Note over C,D: ออกรหัสเป็นชุด · plaintext ออกจากระบบครั้งเดียว
+    C->>+A: POST /v1/coupon-types/id/codes · { quantity: 3 }
+    A->>+D: BEGIN
+    A->>D: INSERT idempotency_key
+    A->>D: SELECT coupon_type · ต้อง LIVE และยังไม่หมดอายุ
+    A->>D: INSERT operation COUPON_ISSUE + issue_batch
+    A->>D: INSERT operation_step ตามจำนวน · step ละไม่เกิน 500 ใบ
+    loop ทีละใบ
+        A->>A: plaintext = generateCode() จาก CSPRNG
+        A->>A: code_hash = sha256(plaintext)
+        A->>A: code_ref = sha256(id) · ไม่ใช่ของ plaintext
+        A->>D: INSERT coupon_code (code_hash, code_ref)
+        Note right of D: trigger ตรวจว่า code_ref = sha256(id)<br/>และตรวจโควตาใต้ advisory lock
+    end
+    A->>D: INSERT outbox · payload ไม่มีรหัส
+    A->>D: UPDATE idempotency_key · response_body ไม่มีรหัส
+    D-->>-A: COMMIT
+    A-->>-C: 202 { codes[] } + คำเตือนว่าจะไม่ส่งอีก
+    Note right of A: plaintext อยู่ในหน่วยความจำ<br/>ของ request นี้เท่านั้น
+    end
+
+    Note over W,N: mint บน chain · ใช้ code_ref ที่คำนวณจาก id ได้เอง
+    W->>+D: claim outbox FOR UPDATE SKIP LOCKED
+    D-->>-W: operation + batch
+    W->>D: SELECT coupon_code.id ของ batch นี้
+    W->>W: code_ref = sha256(id) · ไม่ต้องรู้ plaintext
+    W->>D: UPDATE step SET raw_tx nonce · COMMIT ก่อน broadcast
+    W->>+N: mintCoupon(chainTypeId, code_ref[])
+    N-->>-W: tx_hash
+
+    Note over P,D: PROJECT
+    P->>+D: chain_event WHERE applied_at IS NULL
+    D-->>-P: CouponMinted · code_ref
+    P->>D: จับคู่ code_ref กลับไปหา coupon_code
+    Note right of P: จับคู่ได้เพราะ code_ref มาจาก id<br/>ถ้ามาจาก plaintext จะจับคู่ไม่ได้เลย
+    P->>D: operation → FINALIZED
+
+    Note over C,A: ลูกค้ายื่นรหัสมาใช้
+    C->>+A: ยื่น plaintext
+    A->>D: SELECT coupon_code WHERE code_hash = sha256(plaintext)
+    A-->>-C: เจอใบไหน สถานะอะไร
+```
+
+### ตารางที่ flow นี้แตะ
+
+```mermaid
+erDiagram
+    MERCHANT        ||--o{ COUPON_TYPE : "สร้างประเภทคูปอง"
+    COUPON_TYPE     ||--o| COUPON_TYPE_CHAIN : "มีได้เมื่อ deploy เสร็จ"
+    COUPON_TYPE     ||--o{ COUPON_CODE : "ออกได้ไม่เกิน total_supply"
+    COUPON_TYPE     ||--o{ ISSUE_BATCH : "ออกเป็นชุด"
+    ISSUE_BATCH     ||--o{ COUPON_CODE : "ชุดละหลายใบ"
+    IDEMPOTENCY_KEY ||--o| OPERATION : "ชี้ไปที่"
+    OPERATION       ||--o{ OPERATION_STEP : "step ละไม่เกิน 500 ใบ"
+    OPERATION       ||--|| OUTBOX : "ปลุก worker"
+    OPERATION       ||--o| ISSUE_BATCH : "งานที่ทำให้ชุดนี้"
+    SIGNER          ||--o{ OPERATION_STEP : "เซ็นให้"
+
+    COUPON_TYPE {
+        text id PK
+        text merchant_id FK
+        text name UK "ซ้ำในร้านไม่ได้ ถ้ายังไม่ FAILED"
+        numeric face_value "78,0 · base units"
+        int total_supply "ประกาศแล้วเปลี่ยนไม่ได้"
+        enum status "REQUESTED LIVE FAILED RETIRED"
+        timestamptz expires_at "ต้องหลัง created_at"
+    }
+    COUPON_TYPE_CHAIN {
+        text coupon_type_id PK
+        bytea contract_address UK "แก้ไม่ได้หลังเขียน"
+        numeric chain_type_id UK "78,0"
+        bigint deployed_block
+    }
+    COUPON_CODE {
+        text id PK
+        text coupon_type_id FK
+        bytea code_hash UK "sha256(plaintext) · ใช้ค้นหา"
+        bytea code_ref UK "sha256(id) · ส่งขึ้น chain"
+        enum state "ISSUED HELD REDEEMED EXPIRED VOIDED"
+        enum holder_kind "ต้องมาคู่กับ holder_id"
+        text holder_id
+        text issue_batch_id FK
+    }
+    ISSUE_BATCH {
+        text id PK
+        text coupon_type_id FK
+        text operation_id FK
+        int quantity "1 ถึง 10000"
+    }
+    OPERATION {
+        text id PK
+        enum kind "COUPON_TYPE_CREATE COUPON_ISSUE"
+        enum status "PENDING..FINALIZED"
+        text subject_id UK "coupon_type_id · กัน deploy ซ้อน"
+        jsonb payload "ไม่มีรหัสอยู่ในนี้"
+    }
+    OPERATION_STEP {
+        text id PK
+        text operation_id FK
+        int step_index UK
+        int mint_count "ไม่เกิน 500"
+        bigint nonce UK
+        bytea raw_tx "COMMIT ก่อน broadcast"
+        bytea tx_hash UK
+    }
+    OUTBOX {
+        text id PK
+        text operation_id FK
+        text topic "coupon.issue.v1"
+        timestamptz sent_at
+    }
+```
+
+### วงจรชีวิตของสิ่งที่ feature นี้ดูแล
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> ISSUED : ออกรหัส · plaintext ส่งออกครั้งเดียว
+    ISSUED --> HELD : แจกหรือขายให้ผู้ถือ
+    ISSUED --> VOIDED : ร้านยกเลิกก่อนแจก
+    HELD --> REDEEMED : ใช้แล้ว · ดู FEAT-11
+    ISSUED --> EXPIRED : เลยวันหมดอายุของประเภท
+    HELD --> EXPIRED : เลยวันหมดอายุของประเภท
+    VOIDED --> [*]
+    REDEEMED --> [*]
+    EXPIRED --> [*]
+    note right of VOIDED
+        ปล่อยโควตาคืน
+        ร้านออกใบใหม่แทนได้
+        trigger นับเฉพาะใบที่ไม่ใช่ VOIDED
+    end note
+    note right of HELD
+        ต้องมีทั้ง holder_kind และ holder_id
+        CHECK บังคับว่าใส่อย่างเดียวไม่ได้
+    end note
+```
+
 ## เรื่องสำคัญที่สุด · รหัสคูปองไม่เคยถูกเก็บลงฐานข้อมูล
 
 | สิ่งที่เก็บ | คืออะไร | ใช้ทำอะไร |

@@ -32,6 +32,290 @@ pack12/
 **34** ข้อรับประกันที่ผ่าน · **0** ไม่ผ่าน · **16** ตารางที่รันจริง · **38** index · **9** trigger · **12** ฟังก์ชัน
 
 
+## แผนภาพ
+
+เขียนด้วย Mermaid · GitHub เรนเดอร์ให้เอง แก้ข้อความในนี้ได้ตรงๆ ไม่ต้องวาดใหม่
+
+### เส้นทางของหนึ่งคำขอ
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Cus as ลูกค้า
+    participant Api as api
+    participant Psp as ผู้ให้บริการชำระเงิน
+    participant Db as postgres
+    participant Wrk as worker
+    participant Ch as chain
+    participant Idx as indexer
+
+    Note over Cus,Idx: เงินบาทจริงเข้ามาก่อน · THB เกิดขึ้นทีหลัง
+
+    Cus->>Api: POST /v1/deposits · amountSatang
+    Api->>Db: BEGIN
+    Note over Api,Db: R1 · INSERT idempotency_key ON CONFLICT DO NOTHING
+    Api->>Db: INSERT thb_deposit · PENDING_PAYMENT
+    Note right of Db: trg_deposit_amount_exact<br/>สตางค์ x 10^16 = base units<br/>ไม่เชื่อโค้ดฝ่ายเดียว
+    Api->>Db: COMMIT
+    Api-->>Cus: 201 paymentUrl · ยังไม่มี THB เกิดขึ้น
+
+    Cus->>Psp: จ่ายเงินบาทจริง
+
+    Note over Cus,Idx: ---- ผู้ให้บริการแจ้งผล ----
+
+    Psp->>Api: POST /v1/webhooks/psp/omise<br/>X-Signature · body ดิบ
+
+    rect rgb(252,246,232)
+        Note over Api,Db: ลำดับนี้สำคัญ
+        Note right of Api: 1 ตรวจ HMAC จาก body ดิบ ก่อน parse<br/>parse แล้ว serialize ใหม่ = byte คนละชุด<br/>เทียบด้วย timingSafeEqual
+        Api->>Db: INSERT psp_webhook (เขียนทั้งที่ลายเซ็นไม่ผ่าน)
+        Note right of Db: provider_event_id UNIQUE<br/>นี่คือ idempotency ตัวจริง<br/>ผู้ให้บริการเลือกคีย์ ไม่ใช่เรา<br/>ix_psp_unprocessed กรองแถวที่ไม่ผ่านออกจากคิว
+    end
+
+    alt ลายเซ็นผ่าน และยอดตรง
+        Api->>Db: UPDATE thb_deposit CONFIRMED
+        Api-->>Psp: 200 received
+    else ยอดไม่ตรงกับที่บันทึกไว้
+        Note right of Api: ไม่แก้ยอดตาม<br/>บันทึกว่าไม่ตรงแล้วรอคนตรวจ<br/>ยืนยันแล้วแก้ยอดไม่ได้อยู่แล้ว
+        Api-->>Psp: 200 received
+    else ลายเซ็นไม่ผ่าน
+        Note right of Db: แถวยังถูกบันทึก<br/>ทิ้งเงียบๆ แปลว่ามีคนลองยิงแล้วไม่มีใครรู้
+        Api-->>Psp: 401
+    end
+
+    Note over Cus,Idx: ---- สั่ง mint ----
+
+    Wrk->>Db: หาการฝากที่ CONFIRMED แต่ยังไม่ mint
+    Wrk->>Db: INSERT operation THB_MINT
+    Wrk->>Db: INSERT thb_mint
+
+    rect rgb(252,240,238)
+        Note over Wrk,Db: F4 · จุดที่ระบบเดิมเสก THB ขึ้นมา
+        Note right of Db: trg_mint_requires_confirmed_deposit<br/>1 การฝากต้อง CONFIRMED<br/>2 ยอดต้องตรงพอดี<br/>3 ปลายทางต้องเป็นเจ้าของการฝาก<br/><br/>primary key บน deposit_id<br/>mint ซ้ำไม่ได้
+    end
+
+    Wrk->>Db: UPDATE step 1 SET raw_tx · COMMIT
+    Note right of Wrk: R2 · raw_tx commit ก่อน broadcast<br/>mint = หนึ่ง step ไม่ใช่สองหรือสาม
+    Wrk->>Ch: mintTHB(to, amount)
+
+    Ch-->>Idx: event Transfer จาก address ศูนย์
+    Idx->>Db: INSERT chain_event
+
+    rect rgb(238,248,240)
+        Note over Idx,Db: ledger สองแถว รวมได้ศูนย์
+        Idx->>Db: INSERT ledger_entry · ปลายทาง +amount
+        Idx->>Db: INSERT ledger_entry · ISSUANCE −amount
+        Note right of Db: trg_issuance_only_from_mint<br/>แถว ISSUANCE ต้องมาจาก kind = THB_MINT<br/>ที่อื่นแตะไม่ได้เลย
+        Idx->>Db: UPDATE thb_balance ทั้งสองบัญชี
+        Idx->>Db: UPDATE thb_deposit MINTED
+        Idx->>Db: COMMIT
+        Note right of Db: ตอน COMMIT<br/>trg_ledger_balanced · รวมได้ศูนย์ไหม<br/>trg_balance_matches_ledger · ยอดตรง ledger ไหม
+    end
+
+    Note over Cus,Idx: ---- ถูกตีกลับทีหลัง ----
+
+    Psp->>Api: charge.reverse
+    Api->>Db: อ่าน f_available_thb ของเจ้าของ
+
+    alt ยอดที่ใช้ได้ยังพอ
+        Api->>Db: INSERT deposit_reversal · BURNED
+        Api->>Db: ledger สองแถว ทิศทางกลับกัน
+        Note right of Db: เผา THB คืน · ledger ยังสมดุล
+    else ยอดไม่พอ · ใช้ซื้อของไปแล้ว
+        Api->>Db: INSERT deposit_reversal · MANUAL_REVIEW
+        Note right of Db: ไม่แตะยอดเลย · ไม่แต่งตัวเลข<br/>trg_reversal_outcome_matches_balance<br/>ปฏิเสธถ้าอ้างผลลัพธ์ไม่ตรงกับยอดจริง<br/>ทั้งสองทิศทาง
+    end
+```
+
+### ตารางที่ flow นี้แตะ
+
+```mermaid
+erDiagram
+    psp_webhook ||--o{ thb_deposit : "ยืนยันด้วย"
+    psp_webhook ||--o{ deposit_reversal : "แจ้งตีกลับด้วย"
+    thb_deposit ||--o| thb_mint : "mint ครั้งเดียว"
+    thb_deposit ||--o| deposit_reversal : "ตีกลับครั้งเดียว"
+
+    operation ||--o| thb_mint : "งานที่สร้าง THB"
+    operation ||--o{ deposit_reversal : "งานที่เผาคืน"
+    operation ||--o{ ledger_entry : "การเคลื่อนเงิน · รวมได้ศูนย์"
+    operation ||--o{ operation_step : "หนึ่งขั้น"
+    operation ||--o{ outbox : "commit พร้อมกัน"
+    operation ||--o{ reservation : "เงินที่กันไว้"
+    operation ||--o{ operation_event : "ทุก transition"
+    operation ||--o| idempotency_key : "คำตอบที่เก็บไว้"
+    operation ||--o{ chain_event : "event ที่ตรงกัน"
+    chain_event ||--o{ thb_mint : "event ที่ยืนยันการ mint"
+    signer ||--o{ operation_step : "เซ็น"
+
+    merchant {
+        text id PK
+        merchant_status status
+    }
+
+    customer {
+        text id PK
+    }
+
+    psp_webhook {
+        text id PK
+        text provider
+        text provider_event_id "UNIQUE กับ provider · idempotency ตัวจริง"
+        bytea raw_body "แก้ไม่ได้ · เป็นหลักฐาน"
+        text signature "HMAC · ตรวจจาก body ดิบ"
+        boolean signature_ok "ไม่ผ่านก็ยังบันทึก แต่ไม่เข้าคิวงาน"
+        timestamptz processed_at "ช่องเดียวที่แก้ได้"
+    }
+
+    thb_deposit {
+        text id PK
+        holder_kind holder_kind
+        text holder_id
+        text provider_ref "UNIQUE กับ provider · ผู้ให้บริการเลือกค่านี้"
+        bigint amount_satang "หน่วยเงินบาทจริง 1 ส่วน 100"
+        numeric amount_base "หน่วยบน chain · สตางค์ คูณ 10 ยกกำลัง 16"
+        deposit_status status "ข้ามขั้นไม่ได้"
+        text webhook_id FK "ยืนยันแล้วต้องมี · ยืนยันเองลอยๆ ไม่ได้"
+        timestamptz confirmed_at
+        timestamptz minted_at
+    }
+
+    thb_mint {
+        text deposit_id PK "คีย์เป็น deposit_id · mint ได้ครั้งเดียว"
+        text operation_id FK "UNIQUE"
+        numeric amount_base "ต้องเท่ากับยอดที่ฝากพอดี"
+        ledger_account to_account "ต้องเป็นเจ้าของการฝาก"
+        text to_account_id
+        bytea tx_hash
+        bigint minted_block
+    }
+
+    deposit_reversal {
+        text id PK
+        text deposit_id FK "UNIQUE · ตีกลับได้ครั้งเดียว"
+        numeric amount_base
+        numeric available_at_reversal "ยอดที่ใช้ได้ตอนนั้น · บันทึกไว้"
+        reversal_outcome outcome "ต้องตรงกับยอดข้างบน · เลือกเองไม่ได้"
+        text note
+    }
+
+    thb_balance {
+        ledger_account account PK
+        text account_id PK
+        numeric amount "ติดลบได้เฉพาะ ISSUANCE"
+    }
+
+    ledger_entry {
+        text id PK
+        text operation_id FK "ผลรวมต่อ operation ต้องเป็นศูนย์"
+        integer entry_seq "UNIQUE กับ operation_id"
+        ledger_account account "ISSUANCE ได้จาก THB_MINT เท่านั้น"
+        text account_id
+        numeric amount "ลบคือออก บวกคือเข้า · ศูนย์ไม่ยอมรับ"
+    }
+
+    idempotency_key {
+        text id PK
+        text scope "UNIQUE กับ key"
+        bytea fingerprint "hash ตรงๆ · ห้าม HMAC (IK-23)"
+        jsonb response_body
+    }
+
+    operation {
+        text id PK
+        text actor_scope "system:minter หรือ system:psp"
+        operation_kind kind "THB_MINT"
+        operation_status status "uq_mint_inflight กันงานซ้อน"
+        text subject_id "deposit ที่เกี่ยวข้อง"
+    }
+
+    operation_step {
+        text id PK
+        integer step_index "1 เท่านั้น"
+        text name "mintTHB"
+        bytea raw_tx "R2 · commit ก่อน broadcast"
+        bytea tx_hash "UNIQUE"
+        step_status status
+    }
+
+    reservation {
+        text id PK
+        reservation_subject subject_type "THB_BALANCE"
+        text subject_id
+        numeric amount "f_available_thb ใช้คำนวณยอดที่เผาได้"
+        timestamptz released_at
+    }
+
+    outbox {
+        text id PK
+        text topic "thb.mint.v1"
+        timestamptz sent_at
+    }
+
+    operation_event {
+        text id PK
+        operation_status to_status
+        actor_type actor
+    }
+
+    signer {
+        bytea address PK
+        text key_ref "KMS · ไม่มี private key ในฐานข้อมูล"
+    }
+
+    chain_event {
+        text id PK
+        bytea tx_hash "UNIQUE กับ log_index"
+        integer log_index
+        bytea block_hash
+    }
+```
+
+### วงจรชีวิตของสิ่งที่ feature นี้ดูแล
+
+```mermaid
+stateDiagram-v2
+    direction TB
+
+    [*] --> PENDING_PAYMENT : สร้างรายการฝาก
+
+    note right of PENDING_PAYMENT
+        ยังไม่มี THB เกิดขึ้น
+        mint จากสถานะนี้ = F4
+        ถูกปิดที่ trigger
+    end note
+
+    PENDING_PAYMENT --> FAILED : จ่ายไม่สำเร็จ
+    PENDING_PAYMENT --> EXPIRED : หมดเวลารอจ่าย
+    PENDING_PAYMENT --> CONFIRMED : webhook ยืนยัน · ลายเซ็นผ่าน · ยอดตรง
+
+    note right of CONFIRMED
+        เงินบาทเข้าแล้ว
+        สถานะเดียวที่ mint ได้
+        และต้องมี webhook_id อ้างอิง
+    end note
+
+    CONFIRMED --> MINTED : mintTHB FINALIZED
+    MINTED --> REVERSED : ถูกตีกลับ
+
+    note right of MINTED
+        ledger สองแถว รวมได้ศูนย์
+        ปลายทาง บวก · ISSUANCE ลบ
+        กลับไป CONFIRMED ไม่ได้
+    end note
+
+    note left of REVERSED
+        ยอดที่ใช้ได้พอ → เผาคืน
+        ยอดไม่พอ → MANUAL_REVIEW
+        ผลลัพธ์คำนวณจากยอดจริง
+        เลือกเองไม่ได้ทั้งสองทาง
+    end note
+
+    FAILED --> [*]
+    EXPIRED --> [*]
+    REVERSED --> [*]
+```
+
 ## คำถามของ feature นี้
 
 ไม่ใช่ "mint อย่างไร" แต่เป็น **"อะไรทำให้การ mint ครั้งหนึ่งถูกต้อง"**

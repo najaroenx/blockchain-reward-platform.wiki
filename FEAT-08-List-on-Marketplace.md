@@ -24,6 +24,179 @@ pack08/
 **25** ข้อรับประกันที่ผ่าน · **0** ไม่ผ่าน · **14** ตารางที่รันจริง · **32** index · **4** trigger · **4** ฟังก์ชัน
 
 
+## แผนภาพ
+
+เขียนด้วย Mermaid · GitHub เรนเดอร์ให้เอง แก้ข้อความในนี้ได้ตรงๆ ไม่ต้องวาดใหม่
+
+### เส้นทางของหนึ่งคำขอ
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as client
+    participant A as api
+    participant D as PostgreSQL
+    participant W as worker
+    participant N as chain
+    participant I as indexer
+    participant P as projector
+
+    rect rgb(248,249,250)
+    Note over C,D: ADMIT · api · transaction เดียว
+    C->>+A: POST /v1/listings · { couponTypeId, unitPrice, couponCodeIds[5] }
+    A->>A: ใบซ้ำในคำขอไหม · unitPrice เป็น string และมากกว่า 0 ไหม
+    A->>A: totalPrice = unitPrice × 5 ผ่าน bigint
+    A->>+D: BEGIN
+    A->>D: INSERT idempotency_key ON CONFLICT DO NOTHING
+    A->>D: INSERT listing · status PENDING · quantity 5
+    loop ทีละใบ
+        A->>D: INSERT listing_item
+        Note right of D: trigger ตรวจ 4 ข้อ<br/>HELD · อยู่ในมือผู้ขาย<br/>ประเภทตรงกัน · ยังไม่หมดอายุ
+    end
+    A->>D: INSERT operation LISTING_CREATE · PENDING
+    A->>D: INSERT operation_step ×3 · approve, createListing, lock
+    A->>D: INSERT reservation COUPON_UNIT ×5 + LISTING ×1
+    Note right of D: uq_reservation_exclusive<br/>ใบที่ลงขายอยู่แล้ว → 409 ทันที
+    A->>D: INSERT outbox · listing.create.v1
+    A->>D: UPDATE idempotency_key SET response 202
+    D-->>-A: COMMIT
+    A-->>-C: 202 { listingId, stepCount 3 }
+    end
+
+    Note over W,N: SUBMIT · สาม tx ที่ต้องเรียงกัน
+    W->>+D: claim outbox FOR UPDATE SKIP LOCKED
+    D-->>-W: operation + step ที่ยัง PENDING
+    W->>D: SELECT next_nonce FROM signer FOR UPDATE
+    W->>W: build raw_tx · approveCoupon
+    W->>D: UPDATE step 1 SET raw_tx nonce · COMMIT ก่อน broadcast
+    W->>+N: eth_sendRawTransaction
+    N-->>-W: tx_hash
+    W->>D: UPDATE step 1 → SUBMITTED
+
+    Note over I,N: indexer เห็น log แล้ว projector เลื่อน step
+    I->>+N: eth_getLogs fromBlock = cursor
+    N-->>-I: Approval
+    I->>D: INSERT chain_event ON CONFLICT DO NOTHING
+    P->>D: step 1 → FINALIZED เมื่อผ่าน N block
+
+    Note over W,N: step 2 เริ่มได้ก็ต่อเมื่อ step 1 จบ
+    W->>+N: createListing(couponTypeId, codeRef[], unitPrice)
+    N-->>-W: tx_hash
+    P->>D: step 2 → FINALIZED
+    P->>D: INSERT listing_chain · chain_listing_id
+
+    Note over W,N: step 3 ย้ายคูปองเข้า escrow
+    W->>+N: lockInVault(chainListingId)
+    N-->>-W: tx_hash
+    alt ทั้งสาม step FINALIZED
+        P->>D: listing → ACTIVE · active_at
+        P->>D: operation → FINALIZED
+        Note right of D: ยังไม่ปล่อย reservation<br/>คูปองต้องถูกกันไว้จนกว่าจะขายหรือถอด
+    else step ใด step หนึ่งล้ม
+        P->>D: operation → MANUAL_REVIEW
+        Note right of D: คูปองยังถูกกันอยู่<br/>ต้องให้คนตัดสินก่อน
+    end
+
+    C->>+A: GET /v1/listings?couponTypeId
+    A->>D: SELECT listing WHERE status ACTIVE ORDER BY unit_price
+    A-->>-C: รายการที่ขายอยู่ เรียงจากถูกไปแพง
+```
+
+### ตารางที่ flow นี้แตะ
+
+```mermaid
+erDiagram
+    MERCHANT        ||--o{ COUPON_TYPE : "ออกประเภทคูปอง"
+    COUPON_TYPE     ||--o{ COUPON_CODE : "มีหลายใบ"
+    COUPON_TYPE     ||--o{ LISTING : "ลงขายได้หลายรายการ"
+    LISTING         ||--o{ LISTING_ITEM : "ใบที่ขายเจาะจง"
+    COUPON_CODE     ||--o{ LISTING_ITEM : "อยู่ในรายการขาย"
+    LISTING         ||--o| LISTING_CHAIN : "มีได้เมื่อ createListing สำเร็จ"
+    IDEMPOTENCY_KEY ||--o| OPERATION : "ชี้ไปที่"
+    OPERATION       ||--o{ OPERATION_STEP : "สามขั้นเรียงกัน"
+    OPERATION       ||--|| OUTBOX : "ปลุก worker"
+    OPERATION       ||--o{ RESERVATION : "กันคูปองและรายการ"
+
+    LISTING {
+        text id PK
+        enum seller_kind "MERCHANT CUSTOMER"
+        text seller_id
+        text coupon_type_id FK
+        numeric unit_price "78,0 · ต้องมากกว่า 0"
+        int quantity "1 ถึง 500"
+        enum status "PENDING ACTIVE SOLD DELISTED FAILED"
+        timestamptz active_at
+    }
+    LISTING_ITEM {
+        text id PK
+        text listing_id UK
+        text coupon_code_id UK "ใบที่ระบุเจาะจง"
+    }
+    LISTING_CHAIN {
+        text listing_id PK
+        bytea contract_address UK "แก้ไม่ได้หลังเขียน"
+        numeric chain_listing_id UK "78,0"
+        bigint created_block
+    }
+    COUPON_CODE {
+        text id PK
+        text coupon_type_id FK
+        bytea code_hash UK
+        bytea code_ref UK
+        enum state "ต้องเป็น HELD ถึงลงขายได้"
+        enum holder_kind "ต้องตรงกับผู้ขาย"
+        text holder_id
+    }
+    RESERVATION {
+        text id PK
+        text operation_id FK
+        enum subject_type "COUPON_UNIT LISTING"
+        text subject_id UK "ของชิ้นเดียวจองซ้อนไม่ได้"
+        timestamptz released_at "ปล่อยได้เมื่องานจบเท่านั้น"
+    }
+    OPERATION {
+        text id PK
+        enum kind "LISTING_CREATE LISTING_DELETE"
+        enum status "PENDING..FINALIZED"
+        text subject_id UK "listing_id · กันสั่งงานซ้อน"
+    }
+    OPERATION_STEP {
+        text id PK
+        text operation_id FK
+        int step_index UK "1 2 3"
+        text name "approveCoupon createListing lockInVault"
+        bigint nonce UK
+        bytea raw_tx "COMMIT ก่อน broadcast"
+        bytea tx_hash UK
+    }
+```
+
+### วงจรชีวิตของสิ่งที่ feature นี้ดูแล
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> PENDING : COMMIT ของ ADMIT สำเร็จ · คูปองถูกกันแล้ว
+    PENDING --> ACTIVE : ทั้งสาม step FINALIZED
+    PENDING --> FAILED : step ใด step หนึ่งล้มถาวร
+    ACTIVE --> SOLD : ขายหมด · ดู FEAT-10
+    ACTIVE --> DELISTED : ผู้ขายถอดออก · ดู FEAT-09
+    FAILED --> [*]
+    SOLD --> [*]
+    DELISTED --> [*]
+    note right of PENDING
+        สามขั้นต้องเรียงกัน
+        approveCoupon
+        createListing
+        lockInVault
+        ขั้นถัดไปเริ่มได้เมื่อขั้นก่อนจบ
+    end note
+    note right of ACTIVE
+        คูปองยังถูกกันอยู่
+        ปล่อยเมื่อขายหมดหรือถอดออกเท่านั้น
+    end note
+```
+
 ## feature นี้คือเหตุผลหลักที่ operation_step ต้องมีอยู่
 
 การลงขายหนึ่งครั้งต้องยิงสาม tx ที่ต้องเรียงกัน

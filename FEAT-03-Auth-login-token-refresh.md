@@ -24,6 +24,161 @@ pack03/
 **15** ข้อรับประกันที่ผ่าน · **0** ไม่ผ่าน · **7** ตารางที่รันจริง · **18** index · **0** trigger · **0** ฟังก์ชัน
 
 
+## แผนภาพ
+
+เขียนด้วย Mermaid · GitHub เรนเดอร์ให้เอง แก้ข้อความในนี้ได้ตรงๆ ไม่ต้องวาดใหม่
+
+### เส้นทางของหนึ่งคำขอ
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant B as browser
+    participant A as api
+    participant H as argon2id
+    participant D as PostgreSQL
+
+    rect rgb(248,249,250)
+    Note over B,D: LOGIN
+    B->>+A: POST /v1/auth/login { email, password }
+    A->>A: normalize email · NFC → trim → lowercase
+    A->>+D: SELECT login_lockout WHERE identifier_hash
+    D-->>-A: ล็อกอยู่ → 423 Retry-After
+    A->>+D: SELECT merchant_admin WHERE email_normalized
+    D-->>-A: แถว หรือ null
+    A->>+H: verify(hash, password)
+    Note right of H: หาอีเมลไม่เจอก็ยังต้อง verify<br/>ด้วย hash ปลอมที่ cost เท่ากัน<br/>ไม่งั้นเวลาตอบบอกคำตอบแทน
+    H-->>-A: true หรือ false
+    alt ล้มเหลว
+        A->>D: INSERT login_attempt succeeded = false
+        A->>D: นับครั้งที่พลาดใน 15 นาที · ถึงเกณฑ์ → upsert login_lockout
+        A-->>B: 401 INVALID_CREDENTIALS
+        Note right of A: รหัสผิด บัญชีถูกปิด ไม่มีอีเมลนี้<br/>ตอบข้อความเดียวกันหมด
+    else สำเร็จ
+        A->>+D: BEGIN
+        A->>D: INSERT auth_session · family ใหม่ · เก็บ sha256 ของ token
+        A->>D: INSERT login_attempt succeeded = true
+        A->>D: DELETE login_lockout
+        A->>D: INSERT auth_event LOGIN_OK
+        D-->>-A: COMMIT
+        A->>A: เซ็น JWT อายุ 15 นาที · ไม่มี role ใน payload
+        A-->>-B: 200 { accessToken } + Set-Cookie refresh HttpOnly
+    end
+    end
+
+    Note over B,D: REFRESH · หมุนทุกครั้ง
+    B->>+A: POST /v1/auth/refresh · cookie refresh token
+    A->>+D: BEGIN
+    A->>D: SELECT auth_session WHERE refresh_token_hash = sha256(token)
+    alt ไม่พบ
+        A-->>B: 401 REFRESH_TOKEN_INVALID
+    else used_at ไม่ว่าง · มีคนใช้ใบนี้ไปแล้ว
+        Note right of D: สองเครื่องถือใบเดียวกัน<br/>เกิดขึ้นได้ทางเดียวคือถูกขโมย
+        A->>D: UPDATE ทั้ง family SET revoked_reason = REUSE_DETECTED
+        A->>D: INSERT auth_event REUSE_DETECTED
+        A-->>B: 401 SESSION_COMPROMISED · ทุกเครื่องหลุดพร้อมกัน
+    else ปกติ
+        A->>D: UPDATE ใบปัจจุบัน SET used_at, revoked_reason = ROTATED
+        A->>D: INSERT ใบใหม่ · parent_id = ใบเดิม
+        Note right of D: uq_session_parent<br/>ใบหนึ่งมีลูกได้ใบเดียว<br/>หมุนซ้ำชนตรงนี้
+        A->>D: INSERT auth_event REFRESH
+        D-->>-A: COMMIT
+        A-->>-B: 200 { accessToken ใหม่ } + Set-Cookie refresh ใหม่
+    end
+
+    Note over B,D: LOGOUT
+    B->>+A: POST /v1/auth/logout
+    A->>D: UPDATE auth_session SET revoked_reason = LOGOUT WHERE id = sid
+    A-->>-B: 204 · เรียกซ้ำก็ได้ 204 เหมือนเดิม
+```
+
+### ตารางที่ flow นี้แตะ
+
+```mermaid
+erDiagram
+    MERCHANT       ||--o{ MERCHANT_ADMIN : "มีแอดมินหลายคน"
+    MERCHANT_ADMIN ||--o{ AUTH_SESSION : "ล็อกอินจากหลายเครื่อง"
+    CUSTOMER       ||--o{ AUTH_SESSION : "ล็อกอินจากหลายเครื่อง"
+    AUTH_SESSION   ||--o| AUTH_SESSION : "หมุนเป็นใบถัดไป"
+    AUTH_SESSION   ||--o{ AUTH_EVENT : "บันทึกทุกเหตุการณ์"
+
+    MERCHANT_ADMIN {
+        text id PK
+        text merchant_id FK
+        text email_normalized UK "NFC trim lowercase"
+        text password_hash "argon2id เท่านั้น"
+        timestamptz disabled_at "ปิดแล้วต้องเพิกถอน session"
+        timestamptz last_login_at
+    }
+    CUSTOMER {
+        text id PK
+        bytea tel_hash UK
+        timestamptz disabled_at
+    }
+    AUTH_SESSION {
+        text id PK
+        enum subject_kind "MERCHANT_ADMIN CUSTOMER"
+        text merchant_admin_id FK "คนใดคนหนึ่งเท่านั้น"
+        text customer_id FK "คนใดคนหนึ่งเท่านั้น"
+        text family_id "สายของการหมุน"
+        bytea refresh_token_hash UK "sha256 · ไม่เก็บ plaintext"
+        text parent_id UK "ใบหนึ่งมีลูกได้ใบเดียว"
+        timestamptz expires_at "ต้องหลัง created_at"
+        timestamptz used_at "ใช้หมุนแล้ว"
+        timestamptz revoked_at
+        enum revoked_reason "ว่างไม่ได้ถ้า revoked_at มีค่า"
+    }
+    LOGIN_ATTEMPT {
+        text id PK
+        bytea identifier_hash "ไม่เก็บอีเมลตรงๆ"
+        bytea ip_hash "ไม่เก็บ IP ตรงๆ"
+        boolean succeeded
+        text failure_code "ว่างเมื่อสำเร็จ"
+        timestamptz created_at
+    }
+    LOGIN_LOCKOUT {
+        bytea identifier_hash PK
+        timestamptz locked_until
+        int attempt_count
+    }
+    AUTH_EVENT {
+        text id PK
+        enum subject_kind
+        text subject_id
+        text kind "LOGIN_OK LOGIN_FAIL REFRESH LOGOUT REUSE_DETECTED"
+        text session_id FK
+        jsonb metadata
+    }
+```
+
+### วงจรชีวิตของสิ่งที่ feature นี้ดูแล
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> ACTIVE : login สำเร็จ · ออก refresh token
+    ACTIVE --> ROTATED : refresh สำเร็จ · ออกใบลูก
+    ACTIVE --> LOGGED_OUT : ผู้ใช้กดออกจากระบบ
+    ACTIVE --> EXPIRED : เกิน 30 วัน
+    ACTIVE --> ADMIN_REVOKED : ปิดบัญชี หรือเปลี่ยนรหัสผ่าน
+    ROTATED --> COMPROMISED : มีคนเอาใบที่หมุนแล้วมาใช้อีก
+    COMPROMISED --> [*]
+    ROTATED --> [*]
+    LOGGED_OUT --> [*]
+    EXPIRED --> [*]
+    ADMIN_REVOKED --> [*]
+    note right of ROTATED
+        ใบนี้หมดหน้าที่แล้ว
+        แต่ยังเก็บไว้เพื่อจับการขโมย
+        ลบทิ้งเมื่อไหร่ ก็จับไม่ได้อีก
+    end note
+    note right of COMPROMISED
+        ไม่ได้ปฏิเสธแค่ request นี้
+        ทั้ง family ถูกเพิกถอนพร้อมกัน
+        ทุกเครื่องต้องล็อกอินใหม่
+    end note
+```
+
 ## การตัดสินใจหลัก · JWT อายุสั้น + session ในฐานข้อมูล
 
 |  | access token | refresh token |

@@ -32,6 +32,261 @@ pack09/
 **34** ข้อรับประกันที่ผ่าน · **0** ไม่ผ่าน · **15** ตารางที่รันจริง · **39** index · **7** trigger · **7** ฟังก์ชัน
 
 
+## แผนภาพ
+
+เขียนด้วย Mermaid · GitHub เรนเดอร์ให้เอง แก้ข้อความในนี้ได้ตรงๆ ไม่ต้องวาดใหม่
+
+### เส้นทางของหนึ่งคำขอ
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Shop as ร้าน
+    participant Api as api
+    participant Db as postgres
+    participant Wrk as worker
+    participant Ch as chain
+    participant Idx as indexer
+
+    Note over Shop,Idx: ถอดรายการขาย · สอง tx ที่ต้องเรียงกัน
+
+    Shop->>Api: DELETE /v1/listings/lst_x<br/>Idempotency-Key
+    Api->>Db: BEGIN
+
+    rect rgb(238,244,252)
+        Note over Api,Db: R1 · สเตตเมนต์แรกเสมอ · ห้าม try/catch
+        Api->>Db: INSERT idempotency_key ON CONFLICT DO NOTHING
+        Db-->>Api: 1 row
+    end
+
+    rect rgb(252,240,238)
+        Note over Api,Db: ฐานข้อมูลตัดสิน ไม่ใช่โค้ด
+        Api->>Db: INSERT operation (LISTING_DELETE, actor_scope)
+        Note right of Db: trg_delist_admissible<br/>ก รายการมีอยู่ไหม (F5)<br/>ข เป็นของ actor_scope ไหม (F5)<br/>ค สถานะ ACTIVE ไหม<br/><br/>uq_listing_inflight<br/>ง มีงานค้างอยู่ไหม
+        Db-->>Api: ผ่าน
+    end
+
+    Api->>Db: INSERT operation_step 1 cancelListing
+    Api->>Db: INSERT operation_step 2 releaseFromVault
+    Api->>Db: INSERT outbox listing.delete.v1
+    Note right of Api: ไม่จองอะไรเพิ่ม<br/>คูปองถูกจองไว้แล้วตั้งแต่ FEAT-08
+    Api->>Db: COMMIT
+    Api-->>Shop: 202 operationId · stepCount 2
+
+    Note over Shop,Idx: ---- ขั้นที่ 1 · ปิดรายการบน chain ก่อน ----
+
+    Wrk->>Db: claim outbox FOR UPDATE SKIP LOCKED
+    Wrk->>Db: UPDATE step 1 SET raw_tx · COMMIT
+    Note right of Wrk: R2 · raw_tx commit ก่อน broadcast เสมอ
+    Wrk->>Ch: eth_sendRawTransaction cancelListing
+
+    alt chain รับ · ไม่มีใครซื้อตัดหน้า
+        Ch-->>Idx: event ListingCancelled
+        Idx->>Db: INSERT chain_event
+        Idx->>Db: UPDATE step 1 FINALIZED
+
+        Note over Shop,Idx: ---- ขั้นที่ 2 · คูปองออกจาก escrow ----
+        Note right of Db: trg_step_order_gate<br/>ขั้น 2 ยิงได้เมื่อขั้น 1 FINALIZED แล้ว
+        Wrk->>Db: UPDATE step 2 SET raw_tx · COMMIT
+        Wrk->>Ch: eth_sendRawTransaction releaseFromVault
+        Ch-->>Idx: event CouponReleased
+        Idx->>Db: UPDATE step 2 FINALIZED
+        Idx->>Db: UPDATE operation FINALIZED
+
+        rect rgb(238,248,240)
+            Note over Idx,Db: ลำดับนี้สลับไม่ได้
+            Idx->>Db: UPDATE listing_chain close_reason CANCELLED
+            Idx->>Db: UPDATE listing SET status DELISTED
+            Idx->>Db: UPDATE reservation SET released_at
+            Note right of Db: trg_coupon_hold_until_closed<br/>ปล่อยคูปองได้เมื่อรายการปิดแล้ว
+        end
+        Note right of Db: คูปองยัง HELD กับร้านเดิม<br/>ไม่เคยเปลี่ยน state เลย
+
+    else มีคนซื้อตัดหน้า · tx revert
+        Ch-->>Wrk: revert · listing ถูกซื้อไปแล้ว
+        Wrk->>Db: UPDATE operation CHAIN_REVERTED
+        Note right of Db: ไม่ใช่ error ของระบบ<br/>เป็นผลลัพธ์ปกติของการแข่ง
+        Idx->>Db: UPDATE listing_chain close_reason SOLD
+        Idx->>Db: UPDATE listing SET status SOLD
+        Note right of Db: คูปองยังอยู่ใน escrow<br/>การย้ายให้ผู้ซื้อเป็นงานของ FEAT-10
+    end
+```
+
+### ตารางที่ flow นี้แตะ
+
+```mermaid
+erDiagram
+    merchant ||--o{ coupon_type : "ออก"
+    coupon_type ||--o{ coupon_code : "มีใบ"
+    coupon_type ||--o{ listing : "ประเภทที่ขาย"
+
+    listing ||--o{ listing_item : "ประกอบด้วย"
+    coupon_code ||--o{ listing_item : "ถูกใส่ใน"
+    listing ||--o| listing_chain : "ผลจาก chain"
+
+    operation ||--o{ operation_step : "สองขั้น"
+    operation ||--o{ outbox : "commit พร้อมกัน"
+    operation ||--o{ reservation : "ของที่กันไว้"
+    operation ||--o{ operation_event : "ทุก transition"
+    operation ||--o| idempotency_key : "คำตอบที่เก็บไว้"
+    operation ||--o{ chain_event : "event ที่ตรงกัน"
+    signer ||--o{ operation_step : "เซ็น"
+
+    merchant {
+        text id PK
+        merchant_status status
+    }
+
+    customer {
+        text id PK
+    }
+
+    coupon_type {
+        text id PK
+        text merchant_id FK
+        numeric face_value "78 0"
+        timestamptz expires_at
+    }
+
+    coupon_code {
+        text id PK
+        coupon_code_state state "ถอดแล้วยัง HELD ไม่เปลี่ยน"
+        holder_kind holder_kind "ยังเป็นร้านเดิม"
+        text holder_id
+    }
+
+    listing {
+        text id PK
+        holder_kind seller_kind "trg_delist_admissible เทียบกับ actor_scope"
+        text seller_id "F5 · เจ้าของตรวจที่นี่ ไม่ใช่ที่โค้ด"
+        numeric unit_price "78 0"
+        integer quantity
+        listing_status status "ถอดได้เฉพาะ ACTIVE"
+        timestamptz active_at "เติมอัตโนมัติ"
+        timestamptz closed_at "เติมอัตโนมัติเมื่อปิด"
+    }
+
+    listing_item {
+        text id PK
+        text listing_id FK
+        text coupon_code_id FK "ใบที่ระบุเจาะจง ไม่ใช่จำนวน"
+    }
+
+    listing_chain {
+        text listing_id PK
+        bytea contract_address "แก้ไม่ได้"
+        numeric chain_listing_id "แก้ไม่ได้"
+        bigint closed_block
+        bytea closed_tx_hash
+        listing_close_reason close_reason "CANCELLED หรือ SOLD · ตั้งแล้วเปลี่ยนไม่ได้"
+    }
+
+    idempotency_key {
+        text id PK
+        text scope "UNIQUE กับ key"
+        text key
+        bytea fingerprint "sha256 ของ listingId · ห้าม HMAC"
+        integer response_status
+        jsonb response_body
+    }
+
+    operation {
+        text id PK
+        text actor_scope "มาจาก token ไม่ใช่จาก body"
+        operation_kind kind "LISTING_DELETE"
+        operation_status status "uq_listing_inflight กันงานซ้อน"
+        text subject_id "listing ที่จะถอด"
+        text error_note "CHAIN_REVERTED = แพ้คนซื้อ"
+    }
+
+    operation_step {
+        text id PK
+        integer step_index "1 cancelListing · 2 releaseFromVault"
+        text name
+        bytea raw_tx "R2 · commit ก่อน broadcast"
+        bytea tx_hash "UNIQUE"
+        bigint nonce "UNIQUE กับ signer"
+        step_status status "trg_step_order_gate บังคับลำดับ"
+    }
+
+    reservation {
+        text id PK
+        reservation_subject subject_type "COUPON_UNIT หรือ LISTING"
+        text subject_id
+        timestamptz released_at "ปล่อยได้เมื่อรายการปิดแล้ว"
+    }
+
+    outbox {
+        text id PK
+        text topic "listing.delete.v1"
+        timestamptz sent_at "NULL = ยังไม่มีใครหยิบ"
+    }
+
+    operation_event {
+        text id PK
+        operation_status to_status
+        actor_type actor "PLATFORM_ADMIN ถ้า admin สั่ง"
+        jsonb metadata
+    }
+
+    signer {
+        bytea address PK
+        text key_ref "KMS · ไม่มี private key ในฐานข้อมูล"
+        bigint next_nonce
+    }
+
+    chain_event {
+        text id PK
+        bytea tx_hash "UNIQUE กับ log_index"
+        integer log_index
+        bytea block_hash "เทียบซ้ำ ไม่ใช่นับความลึก"
+    }
+```
+
+### วงจรชีวิตของสิ่งที่ feature นี้ดูแล
+
+```mermaid
+stateDiagram-v2
+    direction TB
+
+    [*] --> PENDING : ลงขาย · FEAT-08
+
+    PENDING --> FAILED : สร้างบน chain ไม่สำเร็จ
+    PENDING --> ACTIVE : lockInVault FINALIZED
+
+    note right of PENDING
+        ถอดไม่ได้
+        ยังไม่มี chain_listing_id
+        จะยกเลิกอะไรบน chain ไม่ได้
+    end note
+
+    ACTIVE --> DELISTED : cancelListing สำเร็จ · FEAT-09
+    ACTIVE --> SOLD : มีคนซื้อ · FEAT-10
+
+    note right of ACTIVE
+        สถานะเดียวที่ถอดได้
+        และถอดได้ทีละงาน
+        uq_listing_inflight
+    end note
+
+    DELISTED --> [*]
+    SOLD --> [*]
+    FAILED --> [*]
+
+    note left of DELISTED
+        ปลายทาง
+        ปลุกกลับไป ACTIVE ไม่ได้
+        ลงขายใหม่ = listing ใบใหม่
+        คูปองยัง HELD กับร้านเดิม
+    end note
+
+    note left of SOLD
+        ถอดที่แพ้การแข่งจบที่นี่
+        operation CHAIN_REVERTED
+        close_reason SOLD
+    end note
+```
+
 ## feature นี้มีอยู่เพื่ออะไร
 
 ปิด `F5` โดยตรง
