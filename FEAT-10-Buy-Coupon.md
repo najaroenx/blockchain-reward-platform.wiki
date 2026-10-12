@@ -1,0 +1,287 @@
+# FEAT-10 · Buy Coupon
+
+> Marketplace · 20 ตาราง · 36 ข้อรับประกัน · ผ่านทั้งหมด
+
+| ตาราง | index | trigger | ฟังก์ชัน | ข้อรับประกัน | endpoint | Phase |
+|---|---|---|---|---|---|---|
+| 20 | 47 | 10 | 13 | **36** ผ่านทั้งหมด | 5 | 3 |
+
+### FEAT-10 · Buy Coupon
+
+ลูกค้าซื้อคูปองจาก marketplace · เงินเปลี่ยนมือจริง
+
+```
+pack10/
+├── db/
+│   ├── migration.sql       20 ตาราง · 47 index · 10 trigger (2 ตัว deferred)
+│   └── schema.prisma       ตรวจแล้วตรงกัน 20/20 ตาราง 13/13 enum
+├── api/
+│   └── openapi.yaml        OpenAPI 3.1 · 5 path · 5 operation · 15 schema
+├── src/
+│   ├── types.ts            การคิดเงินทั้งหมด · bigint ทั้งเส้น
+│   └── purchase.service.ts ชั้น ADMIT และ settle · tsc --strict 0 error
+├── tests/
+│   ├── acceptance.sql      36 ข้อรับประกัน
+│   └── last-run.txt         ผลรันจริง
+└── diagrams/
+    ├── sequence.{mmd,svg}  ตั้งแต่กดซื้อถึงเงินถึงผู้ขาย
+    ├── er.{mmd,svg}        ความสัมพันธ์ของ 20 ตาราง
+    └── state.{mmd,svg}     วงจรชีวิตของการซื้อหนึ่งครั้ง
+```
+
+**36** ข้อรับประกันที่ผ่าน · **0** ไม่ผ่าน · **20** ตารางที่รันจริง · **47** index · **10** trigger · **13** ฟังก์ชัน
+
+
+## feature นี้ปิดสองช่องที่อยู่ตรงข้ามกันพอดี
+
+ข้างหนึ่งเงินไม่ไปถึง อีกข้างเงินงอกขึ้นมาเอง
+
+|  | ระบบเดิม | ที่นี่ |
+|---|---|---|
+| `F8` | `Vault.json` มี `lockFunds` `releaseFundsPartial` `returnFunds` ครบ · grep ทั้ง repo **ไม่เจอผู้เรียกเลย** | ทุกการเคลื่อนเงินเป็นแถวใน `ledger_entry` ที่ต้องรวมได้ศูนย์ |
+| `F4` | `autoMintIfNeeded` เสก THB ด้วย admin key เมื่อยอดไม่พอ | ยอดไม่พอ = `409` · ยอดคงเหลือไม่มี setter |
+
+ทั้งสองข้อแก้ด้วยกลไกเดียวกัน — **สมุดบัญชีคู่ที่ฐานข้อมูลบังคับให้สมดุล**
+
+
+## สองกฎที่ตรวจตอน COMMIT
+
+นี่คือส่วนที่ต่างจากทุก pack ก่อนหน้า
+
+```sql
+CREATE CONSTRAINT TRIGGER trg_ledger_balanced
+  AFTER INSERT OR UPDATE ON ledger_entry
+  DEFERRABLE INITIALLY DEFERRED ...     -- ผลรวมต่อ operation = 0
+
+CREATE CONSTRAINT TRIGGER trg_balance_matches_ledger
+  AFTER INSERT OR UPDATE ON thb_balance
+  DEFERRABLE INITIALLY DEFERRED ...     -- ยอด = SUM(ledger ของบัญชีนั้น)
+```
+
+ต้อง deferred เพราะ **ชุดของ ledger ที่สมดุลมีความหมายเป็นชุด ไม่ใช่เป็นแถว**
+แถวแรกที่เขียนลงไปจะไม่สมดุลเสมอ · ตรวจทีละแถวจึงเป็นไปไม่ได้
+
+ผลที่ได้ตรงไปตรงมา — `INSERT` ผ่าน แต่ `COMMIT` ล้ม
+
+```
+INSERT 0 1
+ERROR:  ledger ของ operation op_v รวมได้ -500 ไม่ใช่ศูนย์
+HINT:  เงินออกจากที่หนึ่งต้องเข้าอีกที่หนึ่งเสมอ
+
+INSERT 0 1
+ERROR:  ยอดของบัญชี CUSTOMER_THB:c1 เป็น 777 แต่ ledger รวมได้ 0
+HINT:  ยอดคงเหลือเป็น projection ของ ledger ไม่ใช่ค่าที่ตั้งเองได้
+```
+
+ข้อความที่สองคือ `autoMintIfNeeded` ในรูปของ SQL · มันเขียนลงไปได้ แต่ commit ไม่ผ่าน
+
+##### บัญชี ISSUANCE
+
+`ISSUANCE` เป็นบัญชีคู่ของการนำ THB เข้าระบบ · ยอดติดลบเป็นเรื่องปกติ
+และเป็นบัญชีเดียวที่ `ck_balance_sign` อนุญาตให้ติดลบ
+
+ค่าติดลบของมันเท่ากับ **THB ที่หมุนอยู่ในระบบทั้งหมด** — T17 ตรวจข้อนี้
+ถ้ามีการเสกเงินสำเร็จที่ไหนก็ตาม สองข้างนี้จะไม่เท่ากัน
+
+
+## กันเงิน ไม่ใช่ย้ายเงิน
+
+ตอนรับคำขอ ระบบสร้าง `reservation` ของ `THB_BALANCE` เท่ายอดที่ต้องจ่าย
+เงินยังอยู่ในบัญชีผู้ซื้อ · ยอดที่ใช้ได้ลดลงเท่านั้น · **ไม่มี ledger entry ใดๆ**
+
+ผลคือทางกู้คืนว่างเปล่า — tx revert ก็แค่ปล่อยการจอง ไม่ต้องย้ายเงินกลับ
+**ทางกู้คืนที่ว่างเปล่าคือทางกู้คืนที่ไม่พัง** และทางกู้คืนที่พังคือที่ที่ `F8` ตายไป
+
+THB เป็นของบวกกันได้ ต่างจากคูปอง · `uq_reservation_exclusive` ใช้ไม่ได้
+จึงล็อกด้วย `pg_advisory_xact_lock` ต่อบัญชี แล้วเทียบกับ `f_available_thb`
+สองคำขอพร้อมกันเข้าคิวกัน ไม่ใช่ทั้งคู่อ่านยอดเดิมแล้วผ่านทั้งคู่ (`F1`)
+
+| ของ | กลไก | เพราะ |
+|---|---|---|
+| คูปอง · listing · escrow | partial unique index | ของชิ้นเดียว จองซ้อนไม่ได้เลย |
+| THB · point | advisory lock + คำนวณยอด | บวกกันได้ หลายคำขอแบ่งกันใช้ได้ |
+
+
+## ขั้นที่สองเป็น tx เดียวโดยตั้งใจ
+
+```
+1  approveTHB        อนุมัติเท่า totalPrice พอดี ไม่ใช่ไม่จำกัด
+2  executePurchase   ย้ายทั้งเงินและคูปองใน tx เดียว · atomic
+```
+
+ถ้าแยกเงินกับของเป็นสอง tx จะเกิดสถานะ "จ่ายแล้วแต่ไม่ได้ของ"
+ที่ต้องเขียนทางกู้คืน — และทางกู้คืนนั้นคือที่ที่ `F8` ตายไป
+มีฟังก์ชัน `returnFunds` ครบ แต่ไม่มีใครเรียก
+
+atomic บน chain จึงถูกกว่าทุกทาง · ไม่ต้องเขียนโค้ดที่ไม่มีใครรัน
+
+
+## ค่าธรรมเนียม · ปัดลง และเศษตกเป็นของผู้ขาย
+
+อัตราอยู่ในตาราง `fee_schedule` ที่มี `effective_from` ไม่ใช่ค่าคงที่ในโค้ด
+`purchase.fee_bps` บันทึกอัตราที่ใช้จริงไว้กับแถวนั้น — เปลี่ยนอัตราวันนี้
+ไม่ทำให้ยอดของการซื้อเมื่อวานเปลี่ยนตาม (T23)
+
+`net` คำนวณจาก `total − fee` ไม่ใช่คำนวณแยกสองเส้น
+ถ้าคำนวณแยกกัน ผลรวมจะขาดได้หนึ่งหน่วย และหน่วยนั้นจะหายไปจากระบบ
+ซึ่ง `trg_ledger_balanced` จะไม่ยอม commit ให้ · กฎข้อหนึ่งบังคับอีกข้อ
+
+ฐานข้อมูลตรวจเลขสามทาง ไม่ใช่สองทาง
+
+```
+total = unit_price x quantity
+fee + net = total                      ไม่ขาดไม่เกินแม้หนึ่งหน่วย
+fee = div(total x fee_bps, 10000)      สูตรต้องตรงด้วย
+```
+
+T21 คือข้อที่พิสูจน์ว่าสามทางจำเป็น — ยอดรวมลงตัวแต่สูตรผิด ก็ยังถูกปฏิเสธ
+
+
+## บั๊กที่เจอระหว่างทาง · ควรบันทึกไว้
+
+รอบแรก T15 FAIL ด้วยข้อความ
+
+```
+ยอดของ CUSTOMER_THB:cus_rich เป็น 1000e18 แต่ ledger รวมได้ 840e18
+```
+
+สาเหตุไม่ใช่ตัวเลขผิด แต่เป็นเรื่องที่ไม่ชัดเจนของ Postgres
+
+> **`NEW` ของ constraint trigger ที่ DEFERRED คือค่าของแถว ณ ตอนที่สเตตเมนต์นั้นรัน ไม่ใช่ตอน COMMIT**
+
+แถว `cus_rich` ถูกแก้สองครั้งใน transaction เดียว — ฝากเงิน แล้วจ่ายเงิน
+จึงมี event สองตัวเข้าคิว · ตัวแรกถือ `NEW.amount` เป็นยอดหลังฝาก (1000)
+พอถึง COMMIT มันเทียบ 1000 กับ ledger สุดท้าย (840) แล้ว raise
+ทั้งที่สถานะจริงตอน COMMIT ถูกต้องสมบูรณ์
+
+แก้โดย **ไม่ใช้ `NEW.amount` เลย** · อ่านค่าปัจจุบันจากตารางใหม่ใน trigger
+ทำให้การตรวจเป็น "แถวตอนนี้ตรงกับ ledger ตอนนี้ไหม" ซึ่งเป็นสิ่งที่ต้องการจริง
+และให้ผลเหมือนกันไม่ว่าจะมี event เข้าคิวกี่ตัว
+
+บทเรียน — `NEW` ใน deferred trigger ใช้ได้เฉพาะกับช่องที่ไม่เปลี่ยน
+(`account` `account_id` `operation_id`) ส่วนค่าที่สะสมต้องอ่านสดทุกครั้ง
+
+
+## ข้อที่ต่างจาก data-model-v1
+
+`data-model-v1` Group D มี `merchant_balance` · pack นี้ใช้ `thb_balance`
+ที่คีย์ด้วย `(account, account_id)` แทน
+
+เหตุผล — ใน marketplace **ลูกค้าก็ถือ THB** ไม่ใช่แค่ร้าน
+และ platform ก็ต้องมีบัญชีรับค่าธรรมเนียม · สามบัญชีที่ทำงานเหมือนกันเป๊ะ
+แยกเป็นสามตารางจะได้กฎที่ต้องเขียนซ้ำสามรอบ และ ledger ที่อ้างสามตาราง
+
+ข้อนี้ควรแก้ใน `data-model-v1` · ยังไม่ได้แก้
+
+
+## กฎที่ฝังอยู่ในฐานข้อมูลแล้ว
+
+ดูในหัวข้อด้านบน · กฎของ pack นี้อธิบายไว้ในส่วนการตัดสินใจ
+
+### ตารางที่ pack นี้สร้าง
+
+`merchant` `customer` `signer` `coupon_type` `coupon_code` `listing` `listing_item` `listing_chain` `fee_schedule` `thb_balance` `ledger_entry` `purchase` `coupon_holding` `idempotency_key` `operation` `operation_step` `outbox` `reservation` `operation_event` `chain_event`
+
+## API
+
+| Method | Path | Summary | Idempotency-Key |
+|---|---|---|---|
+| `GET` | `/v1/listings` | รายการที่ขายอยู่ | — |
+| `POST` | `/v1/listings/{listingId}/purchase` | ซื้อรายการขายทั้งใบ | — |
+| `GET` | `/v1/purchases/{purchaseId}` | รายละเอียดการซื้อหนึ่งครั้ง | — |
+| `GET` | `/v1/balance` | ยอด THB ของผู้เรียก | — |
+| `GET` | `/v1/operations/{operationId}` | สถานะงานและขั้นของมัน | ต้องมี |
+
+## Acceptance criteria · 36 ข้อ
+
+| # | ข้อรับประกัน | ผล |
+|---|---|---|
+| `T1` | ซื้อซ้ำด้วย key เดิม → แถวที่สองได้ 0 rows | PASS |
+| `T2` | ซื้อรายการ ACTIVE ของคนอื่น → ยอมรับ | PASS |
+| `T3` | ซื้อรายการขายของตัวเอง → ถูกปฏิเสธ | PASS |
+| `T4` | ซื้อรายการที่ไม่มีอยู่ → ถูกปฏิเสธ | PASS |
+| `T5` | ซื้อรายการที่ DELISTED แล้ว → ถูกปฏิเสธ | PASS |
+| `T6` | F4 · ยอด THB ไม่พอ → ถูกปฏิเสธ ไม่เสกเงินให้ | PASS |
+| `T7` | F4 · ปฏิเสธแล้วไม่มีแถวยอดและไม่มี ledger งอกขึ้น | PASS |
+| `T8` | สองคนซื้อใบเดียวกัน → คนที่สองถูกปฏิเสธ | PASS |
+| `T9` | ซื้อขณะมีคำขอถอดค้าง → ถูกปฏิเสธ | PASS |
+| `T10` | THB บวกกันได้ · จองสองครั้งไม่เกินยอด → ผ่านทั้งคู่ | PASS |
+| `T11` | จองรวมกันเกินยอด → ครั้งที่เกินถูกปฏิเสธ | PASS |
+| `T12` | subject_id ของ THB ไม่มีรูปแบบ → ถูกปฏิเสธด้วย 23514 | PASS |
+| `T13` | F8 · ledger รวมไม่ได้ศูนย์ → ไม่ผ่าน | PASS |
+| `T14` | F4 · ตั้งยอดเองโดยไม่มี ledger → ไม่ผ่าน | PASS |
+| `T15` | F8 · ซื้อสำเร็จ · เงินถึงผู้ขายและ platform จริง | PASS |
+| `T16` | ผลรวม ledger ทั้งตาราง = ศูนย์ | PASS |
+| `T17` | F4 · ลบ ISSUANCE = ผลรวมบัญชีอื่นทั้งหมด | PASS |
+| `T18` | ledger amount = 0 → ถูกปฏิเสธ | PASS |
+| `T19` | fee บวก net ขาดไปหนึ่งหน่วย → ถูกปฏิเสธ | PASS |
+| `T20` | total ไม่เท่ากับ unit คูณ qty → ถูกปฏิเสธ | PASS |
+| `T21` | fee ไม่ตรงกับ bps → ถูกปฏิเสธ แม้ยอดรวมจะลงตัว | PASS |
+| `T22` | ปัดเศษลง · เศษตกเป็นของผู้ขาย (fee 83 · net 3250) | PASS |
+| `T23` | อัตรา fee อิงเวลา · การซื้อเก่าเก็บอัตราของตัวเองไว้ | PASS |
+| `T24` | แก้ราคารายการที่ ACTIVE → ถูกปฏิเสธ | PASS |
+| `T25` | ซื้อ = 2 step เรียงกัน approveTHB → executePurchase | PASS |
+| `T26` | ยิง executePurchase ก่อน approveTHB จบ → ถูกปฏิเสธ | PASS |
+| `T27` | R2 · SUBMITTED โดยไม่มี raw_tx → ถูกปฏิเสธ | PASS |
+| `T28` | ย้ายคูปองโดยอ้าง event ที่ไม่มี → ถูกปฏิเสธ | PASS |
+| `T29` | ซื้อสำเร็จ · คูปอง 2 ใบอยู่กับคนซื้อ · listing SOLD | PASS |
+| `T30` | ขายรายการเดิมซ้ำ → ชน uq_purchase_listing | PASS |
+| `T31` | tx revert · ปล่อยจองคืน · ยอดไม่เปลี่ยน ยอดใช้ได้เพิ่ม | PASS |
+| `T32` | ปล่อยจองขณะ operation ยัง PENDING → ถูกปฏิเสธ | PASS |
+| `T33` | ยอดลูกค้าติดลบ → ถูกปฏิเสธ | PASS |
+| `T34` | outbox topic ไม่มี .vN → ถูกปฏิเสธ | PASS |
+| `T35` | อ่าน log ช่วงเดิมซ้ำ → chain_event ไม่เกิดแถวซ้ำ | PASS |
+| `T36` | ปิดท้าย · ledger รวม 0 และทุกยอดตรงกับ ledger ของตัวเอง | PASS |
+
+## ยังไม่ได้ทำหรือยังไม่ได้ตัดสิน
+
+### สิ่งที่ยังไม่ได้ตัดสิน
+
+- ซื้อบางส่วนของรายการ · ตอนนี้ซื้อทั้งใบเท่านั้น
+ถ้าจะให้ซื้อบางส่วน ต้องตอบว่า `uq_purchase_listing` จะเปลี่ยนเป็นอะไร
+และคูปองที่เหลือยังอยู่ใน listing เดิมหรือแตกเป็นใบใหม่
+- `PLATFORM_THB` ถอนออกจากระบบอย่างไร · ตอนนี้ยอดสะสมอยู่เฉยๆ
+การถอนต้องมีคู่บัญชีที่ไม่ใช่ `ISSUANCE` ไม่งั้น THB ในระบบจะไม่ตรง
+- ค่าธรรมเนียมควรหักจากผู้ซื้อหรือผู้ขาย · ตอนนี้หักจากยอดที่ผู้ขายได้รับ
+ผู้ซื้อจ่ายเท่าราคาที่เห็น ซึ่งน่าจะถูก แต่ยังไม่ได้ยืนยันกับฝั่ง business
+- `expectedTotalPrice` ควรเป็น required ไหม · ตอนนี้ required
+ทำให้ client ต้องอ่านราคาก่อนซื้อเสมอ ซึ่งเป็นภาระแต่กันความผิดพลาดได้
+
+
+## งานใน backlog ที่เกี่ยวข้อง
+
+| Key | งาน | Epic | Sprint | Est |
+|---|---|---|---|---|
+| [BE-0708](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0708) | ยืนยัน schema และ acceptance ของ FEAT-10 บน schema รวม | [EP-07](Roadmap) | [10](Sprint-Plan) | 5 |
+| [BE-0709](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0709) | POST purchase กันเงินและกันของ | [EP-07](Roadmap) | [11](Sprint-Plan) | 8 |
+| [BE-0710](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0710) | ledger ค่าธรรมเนียมและการปัดเศษ | [EP-07](Roadmap) | [11](Sprint-Plan) | 8 |
+| [BE-0711](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0711) | worker ชำระเงินและส่งมอบใน tx เดียว | [EP-07](Roadmap) | [11](Sprint-Plan) | 5 |
+| [BE-0712](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0712) | GET purchases และ GET balance | [EP-07](Roadmap) | [11](Sprint-Plan) | 3 |
+| [BE-0795](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0795) | ตัดสินใจ: ซื้อบางส่วนของรายการ | [EP-07](Roadmap) | [11](Sprint-Plan) | 2 |
+| [BE-0796](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0796) | ปิดช่องว่าง: PLATFORM_THB ถอนออกจากระบบอย่างไร | [EP-07](Roadmap) | [11](Sprint-Plan) | 3 |
+| [BE-0797](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0797) | ตัดสินใจ: ค่าธรรมเนียมควรหักจากผู้ซื้อหรือผู้ขาย | [EP-07](Roadmap) | [11](Sprint-Plan) | 2 |
+| [BE-0798](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0798) | ตัดสินใจ: expectedTotalPrice ควรเป็น required ไหม | [EP-07](Roadmap) | [11](Sprint-Plan) | 2 |
+
+## วิธีรันของเดิมเพื่ออ้างอิง
+
+```bash
+createdb feat10
+psql -d feat10 -f db/migration.sql
+psql -d feat10 -f tests/acceptance.sql     # ต้องได้ ผ่าน 36 · ไม่ผ่าน 0
+
+npm i -D prisma typescript @types/node
+export DATABASE_URL=postgres://localhost/feat10
+npx prisma db pull                          # ตรวจว่า schema ตรงกัน
+npx prisma generate
+rm -rf typings/                             # แล้วเอา paths ออกจาก tsconfig.json
+npx tsc --noEmit
+```
+
+`fee_schedule` ต้องมีแถวที่ `effective_from <= now()` อย่างน้อยหนึ่งแถว
+ไม่งั้น `feeBpsNow()` โยน error — โดยตั้งใจ · ไม่มีอัตราแล้วคิดเงินไม่ได้
+ค่าตั้งต้นที่เงียบๆ เป็นศูนย์คือการยอมให้ระบบทำงานผิดแบบไม่มีใครรู้
+
+
+
+---
+[หน้าหลัก](Home) · [สถาปัตยกรรม](Architecture) · [แผนงาน](Roadmap) · [API ทั้งหมด](API-Reference)
