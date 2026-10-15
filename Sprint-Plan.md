@@ -2,23 +2,27 @@
 
 sprint ละ 2 สัปดาห์ · ความเร็วที่ใช้วางแผน 40 point ต่อ sprint
 
+**เปลี่ยนจาก 13 เป็น 15 sprint** เพราะงาน smart contract ที่เพิ่มเข้ามา 47 point ดู [Point smart contract](Point-Smart-Contract)
+
 | Sprint | Point | Epic | Task |
 |---|---|---|---|
 | **1** | 38 | EP-00, EP-01, EP-02 | 9 |
-| **2** | 40 | EP-01, EP-02 | 7 |
-| **3** | 40 | EP-02 | 6 |
-| **4** | 38 | EP-02, EP-03 | 9 |
-| **5** | 38 | EP-03, EP-04 | 10 |
+| **2** | 40 | EP-01, EP-02, EP-05 | 8 |
+| **3** | 40 | EP-02 | 7 |
+| **4** | 40 | EP-02, EP-03 | 10 |
+| **5** | 39 | EP-03 | 10 |
 | **6** | 39 | EP-04, EP-05 | 12 |
-| **7** | 39 | EP-05 | 9 |
-| **8** | 40 | EP-06, EP-07, EP-08 | 8 |
-| **9** | 39 | EP-06, EP-10 | 8 |
-| **10** | 39 | EP-07 | 8 |
-| **11** | 39 | EP-07 | 11 |
-| **12** | 39 | EP-09, EP-10 | 8 |
-| **13** | 38 | EP-08, EP-09, EP-10 | 9 |
+| **7** | 39 | EP-05 | 10 |
+| **8** | 39 | EP-05 | 9 |
+| **9** | 40 | EP-06, EP-07, EP-08 | 8 |
+| **10** | 39 | EP-06, EP-10 | 8 |
+| **11** | 39 | EP-07 | 8 |
+| **12** | 39 | EP-07 | 11 |
+| **13** | 39 | EP-09, EP-10 | 8 |
+| **14** | 38 | EP-08, EP-09, EP-10 | 9 |
+| **15** | 5 | EP-05 | 1 |
 
-## Sprint 1 · 38 point
+## Sprint 1 · 38 point · 9 งาน
 
 | Key | งาน | Epic | Est | Risk |
 |---|---|---|---|---|
@@ -32,7 +36,7 @@ sprint ละ 2 สัปดาห์ · ความเร็วที่ใช
 | [BE-0102](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0102) | โมเดล operation step event และ outbox | EP-01 | 5 | med |
 | [BE-0201](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0201) | รวมข้อกำหนด ABI จากทุก pack เป็นสเปคเดียว | EP-02 | 3 | low |
 
-## Sprint 2 · 40 point
+## Sprint 2 · 40 point · 8 งาน
 
 | Key | งาน | Epic | Est | Risk |
 |---|---|---|---|---|
@@ -41,38 +45,43 @@ sprint ละ 2 สัปดาห์ · ความเร็วที่ใช
 | [BE-0105](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0105) | broadcast และการจัดการ nonce | EP-01 | 5 | med |
 | [BE-0106](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0106) | ปล่อยงานที่ค้าง IN_FLIGHT คืนคิว | EP-01 | 3 | low |
 | [BE-0107](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0107) | metrics และ alert ของคิวงาน | EP-01 | 3 | low |
-| [BE-0202](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0202) | contract ของแต้ม PointToken และ factory | EP-02 | 8 | high |
-| [BE-0205](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0205) | contract ของ THB และข้อห้ามการโอนต่อ | EP-02 | 5 | med |
+| [BE-0203](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0203) | contract ของคูปอง Coupon | EP-02 | 8 | high |
+| [BE-0214](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0214) 🆕 | ตัดสินใจ: เลือก Business A B C D ของ Point token | EP-02 | 3 | low |
+| [BE-0592](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0592) 🆕 | ตัดสินใจ: decimals 18 กับหน่วยแต้มที่ผู้ใช้เห็น | EP-05 | 2 | low |
 
-## Sprint 3 · 40 point
+## Sprint 3 · 40 point · 7 งาน
 
 | Key | งาน | Epic | Est | Risk |
 |---|---|---|---|---|
-| [BE-0203](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0203) | contract ของคูปอง Coupon | EP-02 | 8 | high |
+| [BE-0202](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0202) | contract ของแต้ม PointToken และ factory | EP-02 | 8 | high |
 | [BE-0204](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0204) | contract ของตลาดและ Vault | EP-02 | 8 | high |
+| [BE-0205](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0205) | contract ของ THB และข้อห้ามการโอนต่อ | EP-02 | 5 | med |
 | [BE-0206](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0206) | สคริปต์ deploy และบันทึก address ลง config | EP-02 | 3 | low |
 | [BE-0207](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0207) | indexer อ่าน log พร้อม cursor และ lease | EP-02 | 8 | high |
 | [BE-0208](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0208) | decodeLog ของจริง | EP-02 | 5 | med |
-| [BE-0209](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0209) | projector ครบทุก operation_kind | EP-02 | 8 | high |
+| [BE-0215](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0215) 🆕 | ตรวจรับ NewPointToken ที่ส่งมอบมา | EP-02 | 3 | low |
 
-## Sprint 4 · 38 point
+## Sprint 4 · 40 point · 10 งาน
 
 | Key | งาน | Epic | Est | Risk |
 |---|---|---|---|---|
+| [BE-0209](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0209) | projector ครบทุก operation_kind | EP-02 | 8 | high |
 | [BE-0210](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0210) | ตรวจ reorg ด้วย hash และเส้นทาง MANUAL_REVIEW | EP-02 | 8 | high |
 | [BE-0211](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0211) | finality config และการเกิด FINALIZED | EP-02 | 3 | low |
 | [BE-0212](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0212) | replay projections พร้อม advisory lock | EP-02 | 3 | low |
 | [BE-0213](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0213) | endpoint ภายในสำหรับ ops | EP-02 | 3 | low |
+| [BE-0216](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0216) 🆕 | deploy Factory และ token บน chain จำลอง | EP-02 | 3 | low |
+| [BE-0217](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0217) 🆕 | configureBusiness และ runbook ของการตั้งค่าครั้งเดียว | EP-02 | 2 | low |
 | [BE-0301](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0301) | ยืนยัน schema และ acceptance ของ FEAT-01 บน schema รวม | EP-03 | 3 | low |
 | [BE-0302](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0302) | POST /v1/merchants สมัครร้านและตั้งคิว provision | EP-03 | 5 | med |
-| [BE-0303](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0303) | worker ทำ step provision wallet ผ่าน KMS | EP-03 | 8 | high |
 | [BE-0304](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0304) | GET ร้านและ GET สถานะงาน | EP-03 | 2 | low |
-| [BE-0305](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0305) | ยืนยัน schema และ acceptance ของ FEAT-03 บน schema รวม | EP-03 | 3 | low |
 
-## Sprint 5 · 38 point
+## Sprint 5 · 39 point · 10 งาน
 
 | Key | งาน | Epic | Est | Risk |
 |---|---|---|---|---|
+| [BE-0303](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0303) | worker ทำ step provision wallet ผ่าน KMS | EP-03 | 8 | high |
+| [BE-0305](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0305) | ยืนยัน schema และ acceptance ของ FEAT-03 บน schema รวม | EP-03 | 3 | low |
 | [BE-0306](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0306) | POST /v1/auth/login และการกันเดารหัสผ่าน | EP-03 | 5 | med |
 | [BE-0307](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0307) | refresh token แบบหมุน และการจับการขโมย | EP-03 | 5 | med |
 | [BE-0308](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0308) | จัดการ session ดูและเพิกถอน | EP-03 | 3 | low |
@@ -81,13 +90,13 @@ sprint ละ 2 สัปดาห์ · ความเร็วที่ใช
 | [BE-0393](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0393) | ปิดช่องว่าง: การเซ็น JWT จริง | EP-03 | 3 | low |
 | [BE-0394](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0394) | ปิดช่องว่าง: PLATFORM_ADMIN | EP-03 | 3 | low |
 | [BE-0395](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0395) | ปิดช่องว่าง: การหมุน signing key ของ JWT | EP-03 | 3 | low |
-| [BE-0401](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0401) | ยืนยัน schema และ acceptance ของ FEAT-02 บน schema รวม | EP-04 | 5 | med |
-| [BE-0402](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0402) | POST /v1/auth/otp/request และการจำกัดจำนวน | EP-04 | 5 | med |
 
-## Sprint 6 · 39 point
+## Sprint 6 · 39 point · 12 งาน
 
 | Key | งาน | Epic | Est | Risk |
 |---|---|---|---|---|
+| [BE-0401](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0401) | ยืนยัน schema และ acceptance ของ FEAT-02 บน schema รวม | EP-04 | 5 | med |
+| [BE-0402](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0402) | POST /v1/auth/otp/request และการจำกัดจำนวน | EP-04 | 5 | med |
 | [BE-0403](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0403) | POST /v1/auth/otp/verify และการออก session | EP-04 | 5 | med |
 | [BE-0404](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0404) | สร้าง wallet ของลูกค้าและสถานะ PENDING_WALLET | EP-04 | 5 | med |
 | [BE-0405](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0405) | GET /v1/me | EP-04 | 2 | low |
@@ -98,37 +107,50 @@ sprint ละ 2 สัปดาห์ · ความเร็วที่ใช
 | [BE-0495](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0495) | ปิดช่องว่าง: การเทียบ code_hash ใน Postgres ไม่ใช่ constant time | EP-04 | 3 | low |
 | [BE-0496](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0496) | ปิดช่องว่าง: event trigger กันชื่อที่คิดไว้ ไม่ได้กันทุกวิธี | EP-04 | 3 | low |
 | [BE-0501](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0501) | ยืนยัน schema และ acceptance ของ FEAT-04 บน schema รวม | EP-05 | 3 | low |
-| [BE-0502](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0502) | POST /v1/point-types สร้างสกุลแต้ม | EP-05 | 5 | med |
-| [BE-0503](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0503) | worker และ projector ของ point type | EP-05 | 5 | med |
 
-## Sprint 7 · 39 point
+## Sprint 7 · 39 point · 10 งาน
 
 | Key | งาน | Epic | Est | Risk |
 |---|---|---|---|---|
+| [BE-0502](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0502) | POST /v1/point-types สร้างสกุลแต้ม | EP-05 | 5 | med |
+| [BE-0503](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0503) | worker และ projector ของ point type | EP-05 | 5 | med |
 | [BE-0504](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0504) | GET point types และสถานะงาน | EP-05 | 2 | low |
 | [BE-0505](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0505) | ยืนยัน schema และ acceptance ของ FEAT-05 บน schema รวม | EP-05 | 5 | med |
+| [BE-0512](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0512) 🆕 | ปรับโมเดลแต้มใน DB ให้ตรงกับล็อตของ contract | EP-05 | 5 | med |
+| [BE-0513](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0513) 🆕 | inventory และยอดรอแจก | EP-05 | 5 | med |
+| [BE-0514](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0514) 🆕 | สิทธิ์ Marketer และ setMarketer | EP-05 | 3 | low |
+| [BE-0515](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0515) 🆕 | allowSender ความยินยอมของผู้รับก่อนรับโอน | EP-05 | 3 | low |
+| [BE-0516](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0516) 🆕 | ผูก issueId deliveryId transferId เข้ากับ operation | EP-05 | 3 | low |
+| [BE-0518](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0518) 🆕 | เพดาน 256 ล็อตต่อกระเป๋า | EP-05 | 3 | low |
+
+## Sprint 8 · 39 point · 9 งาน
+
+| Key | งาน | Epic | Est | Risk |
+|---|---|---|---|---|
 | [BE-0506](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0506) | POST /v1/point-transfers โอนแต้มเป็นชุด | EP-05 | 8 | high |
 | [BE-0507](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0507) | worker และ projector ของการโอนแต้ม | EP-05 | 5 | med |
 | [BE-0508](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0508) | ยืนยัน schema และ acceptance ของ FEAT-06 บน schema รวม | EP-05 | 3 | low |
 | [BE-0509](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0509) | GET /v1/point-balances พร้อม as_of และ freshness | EP-05 | 5 | med |
 | [BE-0510](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0510) | GET expiry-forecast และ POST expiry-notices | EP-05 | 5 | med |
 | [BE-0511](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0511) | ยอดรวมข้าม point type | EP-05 | 3 | low |
+| [BE-0517](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0517) 🆕 | อ่านยอดจาก contract และกระทบยอดกับฐานข้อมูล | EP-05 | 5 | med |
 | [BE-0591](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0591) | ปิดช่องว่าง: RETIRED | EP-05 | 3 | low |
+| [BE-0593](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0593) 🆕 | ตัดสินใจ: นโยบายการคืนแต้ม | EP-05 | 2 | low |
 
-## Sprint 8 · 40 point
+## Sprint 9 · 40 point · 8 งาน
 
 | Key | งาน | Epic | Est | Risk |
 |---|---|---|---|---|
-| [BE-0801](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0801) | ยืนยัน schema และ acceptance ของ FEAT-12 บน schema รวม | EP-08 | 5 | med |
-| [BE-0802](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0802) | POST /v1/deposits เริ่มการฝากเงิน | EP-08 | 5 | med |
-| [BE-0803](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0803) | POST webhook ของ PSP และการตรวจลายเซ็น | EP-08 | 8 | high |
-| [BE-0804](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0804) | worker mint THB | EP-08 | 8 | high |
 | [BE-0601](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0601) | ยืนยัน schema และ acceptance ของ FEAT-07 บน schema รวม | EP-06 | 5 | med |
 | [BE-0602](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0602) | POST /v1/coupon-types สร้างประเภทคูปอง | EP-06 | 3 | low |
 | [BE-0607](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0607) | ยืนยัน schema และ acceptance ของ FEAT-11 บน schema รวม | EP-06 | 3 | low |
 | [BE-0705](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0705) | ยืนยัน schema และ acceptance ของ FEAT-09 บน schema รวม | EP-07 | 3 | low |
+| [BE-0801](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0801) | ยืนยัน schema และ acceptance ของ FEAT-12 บน schema รวม | EP-08 | 5 | med |
+| [BE-0802](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0802) | POST /v1/deposits เริ่มการฝากเงิน | EP-08 | 5 | med |
+| [BE-0803](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0803) | POST webhook ของ PSP และการตรวจลายเซ็น | EP-08 | 8 | high |
+| [BE-0804](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0804) | worker mint THB | EP-08 | 8 | high |
 
-## Sprint 9 · 39 point
+## Sprint 10 · 39 point · 8 งาน
 
 | Key | งาน | Epic | Est | Risk |
 |---|---|---|---|---|
@@ -141,7 +163,7 @@ sprint ละ 2 สัปดาห์ · ความเร็วที่ใช
 | [BE-0691](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0691) | ปิดช่องว่าง: RETIRED | EP-06 | 3 | low |
 | [BE-1001](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-1001) | unit test harness และเกณฑ์ coverage | EP-10 | 3 | low |
 
-## Sprint 10 · 39 point
+## Sprint 11 · 39 point · 8 งาน
 
 | Key | งาน | Epic | Est | Risk |
 |---|---|---|---|---|
@@ -154,7 +176,7 @@ sprint ละ 2 สัปดาห์ · ความเร็วที่ใช
 | [BE-0708](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0708) | ยืนยัน schema และ acceptance ของ FEAT-10 บน schema รวม | EP-07 | 5 | med |
 | [BE-0791](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0791) | ปิดช่องว่าง: ค่าธรรมเนียม | EP-07 | 3 | low |
 
-## Sprint 11 · 39 point
+## Sprint 12 · 39 point · 11 งาน
 
 | Key | งาน | Epic | Est | Risk |
 |---|---|---|---|---|
@@ -170,7 +192,7 @@ sprint ละ 2 สัปดาห์ · ความเร็วที่ใช
 | [BE-0797](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0797) | ตัดสินใจ: ค่าธรรมเนียมควรหักจากผู้ซื้อหรือผู้ขาย | EP-07 | 2 | low |
 | [BE-0798](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0798) | ตัดสินใจ: expectedTotalPrice ควรเป็น required ไหม | EP-07 | 2 | low |
 
-## Sprint 12 · 39 point
+## Sprint 13 · 39 point · 8 งาน
 
 | Key | งาน | Epic | Est | Risk |
 |---|---|---|---|---|
@@ -183,7 +205,7 @@ sprint ละ 2 สัปดาห์ · ความเร็วที่ใช
 | [BE-1003](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-1003) | e2e เดิน journey จนจบบน testnet | EP-10 | 5 | med |
 | [BE-1005](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-1005) | Postman collection ที่รันได้จริง | EP-10 | 3 | low |
 
-## Sprint 13 · 38 point
+## Sprint 14 · 38 point · 9 งาน
 
 | Key | งาน | Epic | Est | Risk |
 |---|---|---|---|---|
@@ -196,3 +218,9 @@ sprint ละ 2 สัปดาห์ · ความเร็วที่ใช
 | [BE-1007](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-1007) | load test ของการคำนวณยอดคงเหลือ | EP-10 | 3 | low |
 | [BE-1008](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-1008) | chaos test ของเส้นทางที่พังได้ | EP-10 | 5 | med |
 | [BE-1009](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-1009) | runbook และเอกสารส่งมอบให้ทีมหน้าจอ | EP-10 | 3 | low |
+
+## Sprint 15 · 5 point · 1 งาน
+
+| Key | งาน | Epic | Est | Risk |
+|---|---|---|---|---|
+| [BE-0519](https://github.com/najaroenx/blockchain-reward-platform/issues?q=BE-0519) 🆕 | ตัดแต้มตอนซื้อคูปอง ด้วย burn หรือ redeemFEFO | EP-05 | 5 | med |

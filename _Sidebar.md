@@ -12,6 +12,9 @@
 - [Backlog ทั้งหมด](Backlog-Index)
 - [เรื่องที่ยังไม่ตัดสิน](Open-Decisions)
 
+### Smart contract
+- [Point smart contract · A/B/C/D](Point-Smart-Contract)
+
 ### อ้างอิง
 - [API ทั้งหมด](API-Reference)
 - [ตารางฐานข้อมูล](Database-Tables)
