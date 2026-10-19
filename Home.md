@@ -10,7 +10,7 @@
 | ตารางในฐานข้อมูล | 180 (นับรวมทุก pack · ชื่อที่ไม่ซ้ำ 50) |
 | Trigger · ฟังก์ชัน | 60 · 81 |
 | API endpoint | 53 |
-| งานใน backlog | **128 task** · 553 point · 15 sprint |
+| งานใน backlog | **128 task** · 553 point · 8 sprint |
 
 ## เริ่มอ่านจากตรงไหน
 
